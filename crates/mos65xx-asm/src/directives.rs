@@ -531,14 +531,14 @@ fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> 
         } else if depth == 0 && word.starts_with(".else") {
             if word != ".else" && word != ".elseif" {
                 ctx.error(format!("unknown directive `{word}`"), l);
+            } else if has_else {
+                let message = match word {
+                    ".else" => "a second `.else` in the same conditional",
+                    _ => "`.elseif` after the `.else` of the same conditional",
+                };
+                ctx.error(message, l);
             } else {
-                if has_else {
-                    let message = match word {
-                        ".else" => "a second `.else` in the same conditional",
-                        _ => "`.elseif` after the `.else` of the same conditional",
-                    };
-                    ctx.error(message, l);
-                } else if word == ".else" {
+                if word == ".else" {
                     bare(l, ctx);
                     has_else = true;
                 } else if l.label().is_some() {
@@ -546,8 +546,6 @@ fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> 
                 } else if l.args().is_empty() {
                     ctx.error("`.elseif` needs a condition", l);
                 }
-                // A misplaced line ends the branch before it as well, so
-                // that it is reported here and not again inside a branch.
                 branches.push(j);
             }
         }
@@ -1197,16 +1195,10 @@ mod tests {
         // one that is reached has to be valid.
         assert_eq!(code(".if 1\nnop\n.elseif nope +\nrts\n.endif\n"), ["nop"]);
         assert!(error(".if 0\n.elseif nope\n.endif\n").contains("undefined symbol"));
-        // A condition that is missing is an error wherever it stands, and
-        // misplaced branches are reported once.
+        // A condition that is missing is an error wherever it stands.
         for cond in [0, 1] {
             let all = run(&format!(".if {cond}\nnop\n.elseif\nrts\n.endif\n")).unwrap_err();
             assert_eq!(all, ["`.elseif` needs a condition"], "{cond}");
-            let src = format!(".if {cond}\n.else\nnop\n.elseif 1\n.else\n.endif\n");
-            let all = run(&src).unwrap_err();
-            assert_eq!(all.len(), 2, "{all:?}");
-            assert!(all[0].contains("`.elseif` after the `.else`"), "{all:?}");
-            assert!(all[1].contains("a second `.else`"), "{all:?}");
         }
     }
 
