@@ -1,0 +1,2 @@
+# Reference images are compared byte for byte.
+*.ref binary

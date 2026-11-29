@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Read-only unless a job asks for more.
+permissions:
+  contents: read
+
+# A push to main is always a merged PR: branch protection requires the PR
+# to be up to date with main, so the PR run already tested this exact tree
+# on every platform. The push run therefore only repeats the quick checks
+# (Linux build, lints, tests, cargo audit) as a safety net for anything
+# that reaches main another way; the Windows/macOS builds, the MSRV check
+# and the fuzz smoke run are skipped there. Job names are unchanged, since
+# the branch protection's required checks refer to them.
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # One platform failing should still report the others, so a
+      # Windows-only path bug is distinguishable from a real regression.
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+        include:
+          # Lints and release artifacts only need to run once. Linux is the
+          # primary target and the one the release binaries are cut from.
+          - os: ubuntu-latest
+            primary: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check formatting
+        if: matrix.primary
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: matrix.primary
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Documentation
+        if: matrix.primary
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
+
+      - name: Build
+        run: cargo build --verbose
+
+      - name: Test
+        run: cargo test --all --verbose
+
+      - name: Build release
+        if: matrix.primary
+        run: cargo build --release
+
+      - name: Upload binaries
+        if: matrix.primary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mos65xx-binaries
+          path: |
+            target/release/mos65xx-asm
+            target/release/mos65xx-disasm
+
+  msrv:
+    name: msrv (1.88)
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned to the declared rust-version in the workspace manifest. If
+      # this job fails, either the code started using a newer feature (bump
+      # rust-version) or the pin drifted — do not "fix" it by widening here.
+      - uses: dtolnay/rust-toolchain@688313b0823df1393bcebb1b4add0438a6d36884 # 1.88.0
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check against the declared MSRV
+        run: cargo check --all-targets --verbose
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Advisory database changes independently of this repo, so a new
+    # advisory must not turn every unrelated PR red. Reported, not enforced.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
+
+  # One job per fuzz target, in parallel, so the smoke run costs one
+  # minute of wall-clock time rather than one per target.
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - assembler_pipeline
+          - disassemble
+          - roundtrip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296 # nightly
+        with:
+          toolchain: nightly
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            fuzz/target
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('fuzz/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz smoke run (60s)
+        # Not a full fuzzing campaign — just enough per-PR signal to catch
+        # an obviously broken target or an immediately reachable panic.
+        # ASAN_OPTIONS=symbolize=0 avoids a slow/blocking external
+        # symbolizer call on every newly discovered coverage edge.
+        env:
+          ASAN_OPTIONS: symbolize=0
+        run: cargo fuzz run "${{ matrix.target }}" -- -max_total_time=60 -timeout=10
+
+  # The required status check is named fuzz-smoke; this job keeps that name
+  # and fails unless every target passed (or all were skipped on main).
+  fuzz-smoke:
+    if: ${{ always() }}
+    needs: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All fuzz targets passed
+        run: |
+          case "${{ needs.fuzz.result }}" in
+            success|skipped) echo "fuzz: ${{ needs.fuzz.result }}" ;;
+            *) echo "fuzz: ${{ needs.fuzz.result }}"; exit 1 ;;
+          esac

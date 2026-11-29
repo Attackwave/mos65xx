@@ -1,0 +1,11 @@
+[package]
+name = "mos65xx-core"
+description = "Shared types, diagnostics and opcode tables for the MOS 65xx CPU family"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

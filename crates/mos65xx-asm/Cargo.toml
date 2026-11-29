@@ -1,0 +1,12 @@
+[package]
+name = "mos65xx-asm"
+description = "Two-pass assembler for the MOS 65xx CPU family"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mos65xx-core = { workspace = true }

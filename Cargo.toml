@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mos65xx-core",
+    "crates/mos65xx-asm",
+    "crates/mos65xx-disasm",
+    "crates/mos65xx-cli",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Attackwave"]
+license = "MIT"
+repository = "https://github.com/Attackwave/mos65xx"
+
+[workspace.dependencies]
+mos65xx-core = { path = "crates/mos65xx-core" }
+mos65xx-asm = { path = "crates/mos65xx-asm" }
+mos65xx-disasm = { path = "crates/mos65xx-disasm" }
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

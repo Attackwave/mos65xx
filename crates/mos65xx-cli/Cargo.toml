@@ -1,0 +1,27 @@
+[package]
+name = "mos65xx-cli"
+description = "Command-line assembler and disassembler for the MOS 65xx CPU family"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mos65xx-core = { workspace = true }
+mos65xx-asm = { workspace = true }
+mos65xx-disasm = { workspace = true }
+clap = { workspace = true }
+
+# The binaries share their names with the library crates, so their
+# documentation would be written over the libraries' pages.
+[[bin]]
+name = "mos65xx-asm"
+path = "src/bin/mos65xx-asm.rs"
+doc = false
+
+[[bin]]
+name = "mos65xx-disasm"
+path = "src/bin/mos65xx-disasm.rs"
+doc = false

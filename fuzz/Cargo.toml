@@ -1,0 +1,37 @@
+[package]
+name = "mos65xx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mos65xx-core = { path = "../crates/mos65xx-core" }
+mos65xx-asm = { path = "../crates/mos65xx-asm" }
+mos65xx-disasm = { path = "../crates/mos65xx-disasm" }
+
+[[bin]]
+name = "assembler_pipeline"
+path = "fuzz_targets/assembler_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disassemble"
+path = "fuzz_targets/disassemble.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
