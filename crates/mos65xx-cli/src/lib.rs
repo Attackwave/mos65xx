@@ -120,16 +120,21 @@ fn resolved(p: &Path) -> PathBuf {
 pub fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::fd::AsFd;
         use std::os::unix::fs::MetadataExt;
-        let stdin = |p: &Path| {
-            if is_dash(p) {
-                Path::new("/dev/stdin").to_path_buf()
+        // Stdin is asked through the open descriptor itself: `/dev/stdin`
+        // names the redirected file on Linux, but not on every system.
+        let identity = |p: &Path| {
+            let meta = if is_dash(p) {
+                let fd = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+                fs::File::from(fd).metadata().ok()?
             } else {
-                p.to_path_buf()
-            }
+                fs::metadata(p).ok()?
+            };
+            Some((meta.dev(), meta.ino()))
         };
-        if let (Ok(a), Ok(b)) = (fs::metadata(stdin(a)), fs::metadata(stdin(b))) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        if let (Some(a), Some(b)) = (identity(a), identity(b)) {
+            return a == b;
         }
     }
     !is_dash(a) && !is_dash(b) && resolved(a) == resolved(b)
