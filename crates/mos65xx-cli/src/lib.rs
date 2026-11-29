@@ -8,6 +8,7 @@ use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use mos65xx_core::utils::parse_number;
+use mos65xx_disasm::disassembler::address;
 
 /// `-` means stdin or stdout. Everything else is a filesystem path,
 /// including `./-`, the escape hatch for a file literally named `-`.
@@ -21,10 +22,15 @@ pub fn report(message: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
-/// Parse a 16-bit address: `$hex`, `0xhex` or decimal.
-pub fn parse_address(s: &str) -> Result<u16, String> {
+/// Parse an address: `$hex`, `0xhex` or decimal, up to the 24 bits of the
+/// 65816. Whether the CPU level at hand has the address is for the caller
+/// to check.
+pub fn parse_address(s: &str) -> Result<u32, String> {
     match parse_number(s) {
-        Ok(v) => u16::try_from(v).map_err(|_| format!("address {v} does not fit in 16 bits")),
+        Ok(v) => u32::try_from(v)
+            .ok()
+            .filter(|v| *v <= 0xFF_FFFF)
+            .ok_or_else(|| format!("address {v} does not fit in 24 bits")),
         Err(e) => Err(format!("invalid address '{s}': {e}")),
     }
 }
@@ -82,11 +88,13 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Render a symbol table as a symbol file: one `name = $address` line per
-/// symbol whose value is a 16-bit address, sorted by name. Equates that
-/// are not addresses and local labels, whose names no other source can
-/// use, are listed as comments, so that the file stays valid input for
-/// `mos65xx-disasm --symbols`.
-pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
+/// symbol whose value is an address, sorted by name. An address is a
+/// value up to `max_address`, the highest address of the CPU level the
+/// program was assembled for. Equates that are not addresses and local
+/// labels, whose names no other source can use, are listed as comments,
+/// so that the file stays valid input for `mos65xx-disasm --symbols` at
+/// that level.
+pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str, max_address: u32) -> String {
     let mut names: Vec<&String> = symbols.keys().collect();
     // Case-insensitive order, ties broken by the exact name, so the file
     // is stable across runs.
@@ -97,10 +105,13 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
     let mut out = format!("; Symbol table for {title}\n\n");
     for name in names {
         let value = symbols[name];
-        let _ = match u16::try_from(value) {
-            Ok(addr) if name.contains('@') => writeln!(out, "; {name:<18} = ${addr:04x} (local)"),
-            Ok(addr) => writeln!(out, "{name:<20} = ${addr:04x}"),
-            Err(_) => writeln!(out, "; {name:<18} = {value} (not an address)"),
+        let addr = u32::try_from(value).ok().filter(|a| *a <= max_address);
+        let _ = match addr {
+            Some(addr) if name.contains('@') => {
+                writeln!(out, "; {name:<18} = {} (local)", address(addr))
+            }
+            Some(addr) => writeln!(out, "{name:<20} = {}", address(addr)),
+            None => writeln!(out, "; {name:<18} = {value} (not an address)"),
         };
     }
     out
@@ -110,7 +121,7 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolEntry {
     pub line: usize,
-    pub addr: u16,
+    pub addr: u32,
     pub name: String,
 }
 
@@ -167,12 +178,14 @@ mod tests {
         assert_eq!(parse_address("$c000"), Ok(0xC000));
         assert_eq!(parse_address("0xFFFF"), Ok(0xFFFF));
         assert_eq!(parse_address("1024"), Ok(1024));
-        for bad in ["", "$10000", "65536", "-1", "main", "$"] {
+        assert_eq!(parse_address("$018000"), Ok(0x01_8000));
+        assert_eq!(parse_address("$ffffff"), Ok(0xFF_FFFF));
+        for bad in ["", "$1000000", "16777216", "-1", "main", "$"] {
             assert!(parse_address(bad).is_err(), "{bad:?}");
         }
     }
 
-    fn entries(text: &str) -> Vec<(usize, u16, String)> {
+    fn entries(text: &str) -> Vec<(usize, u32, String)> {
         parse_symbol_file(text)
             .unwrap()
             .into_iter()
@@ -196,7 +209,7 @@ mod tests {
             ("$1000", 1),
             ("\n$1000 two words", 2),
             ("main $1000", 1),
-            ("big = $10000", 1),
+            ("big = $1000000", 1),
             ("= $1000", 1),
             ("name =", 1),
         ] {
@@ -217,14 +230,14 @@ mod tests {
         .map(|(name, value)| (name.to_string(), value))
         .collect();
         // A file name can hold a line break; the title must not.
-        let text = symbol_table(&symbols, "t\nmain = $1\r.s");
+        let text = symbol_table(&symbols, "t\nmain = $1\r.s", 0xFFFF);
         assert!(
             text.starts_with("; Symbol table for t main = $1 .s\n"),
             "{text}"
         );
         assert!(text.contains("; BAUD"), "{text}");
         assert!(text.contains("; NEG"), "{text}");
-        let names: Vec<(u16, String)> = entries(&text)
+        let names: Vec<(u32, String)> = entries(&text)
             .into_iter()
             .map(|(_, addr, name)| (addr, name))
             .collect();

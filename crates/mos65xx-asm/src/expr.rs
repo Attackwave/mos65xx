@@ -6,13 +6,13 @@
 //! expr   := shift (('+' | '-') shift)*
 //! shift  := mul (('<<' | '>>') mul)*
 //! mul    := unary (('*' | '/' | '%' | '&' | '|' | '^') unary)*
-//! unary  := ('-' | '!' | '<' | '>') unary | primary
+//! unary  := ('-' | '!' | '<' | '>' | '^') unary | primary
 //! primary:= number | '*' | '(' expr ')' | ident
 //! ```
 //!
-//! `<` and `>` in unary position take the low byte and the high byte (bits
-//! 8 to 15) of their operand. They bind like the other unary operators, so
-//! `<x+1` is `(<x)+1`.
+//! `<`, `>` and `^` in unary position take the low byte, the high byte
+//! (bits 8 to 15) and the bank byte (bits 16 to 23) of their operand. They
+//! bind like the other unary operators, so `<x+1` is `(<x)+1`.
 //!
 //! `*` in primary position is the current location counter. Numbers are
 //! `$hex`, `0xhex`, `%bin`, `'c'`, or decimal. A name may contain `@`, which
@@ -139,7 +139,7 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<i64, String> {
         self.skip_ws();
-        let Some(op @ (b'-' | b'!' | b'<' | b'>')) = self.peek() else {
+        let Some(op @ (b'-' | b'!' | b'<' | b'>' | b'^')) = self.peek() else {
             return self.primary();
         };
         self.pos += 1;
@@ -148,7 +148,8 @@ impl Parser<'_> {
             b'-' => value.checked_neg().ok_or_else(|| OVERFLOW.into()),
             b'!' => Ok((value == 0) as i64),
             b'<' => Ok(value & 0xFF),
-            _ => Ok((value >> 8) & 0xFF),
+            b'>' => Ok((value >> 8) & 0xFF),
+            _ => Ok((value >> 16) & 0xFF),
         }
     }
 
@@ -288,6 +289,11 @@ mod tests {
         assert_eq!(ev(">$1234<<8"), 0x1200);
         assert_eq!(ev("1+<$1234"), 0x35);
         assert_eq!(ev("<>$1234"), 0x12);
+        assert_eq!(ev("^$123456"), 0x12);
+        assert_eq!(ev("^$1234"), 0);
+        assert_eq!(ev("^-1"), 0xFF);
+        // In operator position `^` stays the exclusive or.
+        assert_eq!(ev("$10^^$340000"), 0x24);
         assert_eq!(ev("<<$1234"), 0x34);
         // In operator position they are not comparisons.
         assert!(eval("1 < 2").is_err());

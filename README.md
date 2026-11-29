@@ -1,11 +1,11 @@
 # MOS 65xx Family (mos65xx) Assembler & Disassembler
 
-A two-pass assembler and a linear disassembler for the MOS 6502 family of processors, written in Rust. The two are built to agree with each other: the source the disassembler writes assembles back to the image it was given, byte for byte.
+A two-pass assembler and a linear disassembler for the 65xx family of processors, from the MOS 6502 to the 16-bit 65C816, written in Rust. The two are built to agree with each other: the source the disassembler writes assembles back to the image it was given, byte for byte.
 
 ## Features
 
-- **CPU levels**: the NMOS `6502` (also 6507, 6510, 8502), the CMOS `65C02` (WDC set, which covers the 65SC02), and `6502X`, the NMOS 6502 with its undocumented opcodes.
-- **Two-pass assembler**: pass 1 settles labels and plans every instruction, pass 2 encodes and range-checks every operand. An instruction's length depends only on its addressing mode, so no fixups are needed.
+- **CPU levels**: the NMOS `6502` (also 6507, 6510, 8502), the CMOS `65C02` (WDC set, which covers the 65SC02), `6502X`, the NMOS 6502 with its undocumented opcodes, and the 16-bit `65C816` with its 24-bit addresses.
+- **Two-pass assembler**: pass 1 settles labels and plans every instruction, pass 2 encodes and range-checks every operand. An instruction's length is known when it is laid out, so no fixups are needed.
 - **Preprocessor**: includes, conditional assembly, macros with parameters, repeat blocks, equates.
 - **Output formats**: flat binary, Motorola S-Record (`S0`/`S1`/`S9`), Intel HEX.
 - **Round trip**: `mos65xx-disasm --source` followed by `mos65xx-asm` with the same CPU reproduces the input image exactly.
@@ -28,12 +28,15 @@ The minimum supported Rust version is 1.88.
 | 6502 | `6502`, `6507`, `6510`, `8502` | 151 documented |
 | 65C02 | `65c02`, `w65c02`, `65sc02` | 212 |
 | 6502X | `6502x` | 256 (documented and undocumented) |
+| 65C816 | `65816`, `65c816`, `w65c816` | 256 |
 
 The 65C02 level is the WDC W65C02S set: it includes the Rockwell bit instructions (`RMBn`, `SMBn`, `BBRn`, `BBSn`) and `STP`/`WAI`. A 65SC02 has neither group; its programs assemble at this level, and the level accepts more than that chip executes.
 
 The 65C02 and the 6502X level both extend the 6502 level, in incompatible ways: they give different meanings to the opcodes the base set leaves open. Neither contains the other.
 
 Undocumented mnemonics at the 6502X level: `slo`, `rla`, `sre`, `rra`, `sax`, `lax`, `dcp`, `isc`, `anc`, `alr`, `arr`, `axs`, `las`, `tas`, `shx`, `shy`, `sha`, `ane`, `jam`, and `nop` with operands.
+
+The 65C816 level is the WDC W65C816S set, which is also the CPU core of the 5A22. It contains the 65C02 level without the Rockwell bit instructions, whose opcodes it uses for new addressing modes. See [The 65C816](#the-65c816) for what is different at this level.
 
 ## Assembler (mos65xx-asm)
 
@@ -52,7 +55,7 @@ mos65xx-asm -o - - < hello.s        # binary image on stdout
 | `input` | Assembly source; `-` reads stdin (stdin requires an explicit `-o`) |
 | `-o, --output FILE` | Output file; `-` writes stdout. Default: the input with a `.bin`/`.srec`/`.hex` extension |
 | `-f, --format FMT` | `binary`, `srecord`, or `intel-hex` (default `binary`) |
-| `--origin ADDR` | Initial location counter, `$hex`/`0xhex`/decimal (default `0`); an `.org` in the source overrides it |
+| `--origin ADDR` | Initial location counter, `$hex`/`0xhex`/decimal (default `0`), with a bank byte on the 65C816; an `.org` in the source overrides it |
 | `-c, --cpu NAME` | CPU level (default `6502`); a `.setcpu` directive in the source overrides it |
 | `-I, --include DIR` | Add an `.include` search path, repeatable |
 | `--sym FILE` | Write the symbol table to FILE |
@@ -64,7 +67,9 @@ The assembler refuses to write its output or its symbol table over the source fi
 
 The binary image runs from the lowest to the highest address the program writes to. Gaps in between are filled with `$FF`. The load address is not stored in the file. The S-Record and Intel HEX formats carry addresses and contain only the bytes written.
 
-Writing to an address twice is an error, and so is anything beyond `$FFFF`. A source that emits no bytes at all is an error too.
+Writing to an address twice is an error, and so is anything beyond `$FFFF`, or beyond the end of the bank on the 65C816. A source that emits no bytes at all is an error too.
+
+In a bank other than zero the record formats carry 24-bit addresses: the S-Record file uses `S2` and `S8` records, and the Intel HEX file starts with an extended linear address record.
 
 The summary line counts the bytes of the program, not of the file: `Assembled N instructions, M bytes -> path`.
 
@@ -85,7 +90,7 @@ Reporting stops after 100 errors, and after 100 warnings further warnings are dr
 - `a` and `equ` are reserved words and cannot be symbols, in any case: `a` names the accumulator, and `equ` defines an equate.
 - `;` starts a comment.
 - Numbers: `$hex`, `0xhex`, `%binary`, decimal, and `'c'` for the code of one ASCII character. `*` is the address of the current statement.
-- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then the unary operators `-`, `!` (logical not), `<` (low byte) and `>` (high byte, bits 8 to 15). Parentheses group. Arithmetic is 64-bit, and a result that does not fit is an error. A value is range-checked where it is used.
+- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then the unary operators `-`, `!` (logical not), `<` (low byte), `>` (high byte, bits 8 to 15) and `^` (bank byte, bits 16 to 23). Parentheses group. Arithmetic is 64-bit, and a result that does not fit is an error. A value is range-checked where it is used.
 - The unary operators bind tighter than any other: `#<table+1` is the low byte plus one and can exceed a byte. Write `#<(table+1)` for the low byte of the sum. There are no comparison operators.
 
 ### Operands
@@ -95,25 +100,26 @@ Reporting stops after 100 errors, and after 100 warnings further warnings are dr
 | (none) | Implied, or the accumulator where the instruction has that form (`asl`) |
 | `a` | The accumulator |
 | `#expr` | Immediate |
-| `expr` | Zero-page or absolute address; the target of a branch |
+| `expr` | Zero-page, absolute or long address; the target of a branch |
 | `expr,x` `expr,y` | Indexed |
 | `(expr,x)` | Indexed-indirect; `jmp (expr,x)` on the 65C02 |
 | `(expr),y` | Indirect-indexed |
 | `(expr)` | Indirect: `jmp (expr)`, and the zero-page form of the 65C02 |
-| `expr, expr` | `BBRn`/`BBSn`: zero-page address and branch target |
+| `[expr]` `[expr],y` | Indirect long (65C816); `jml [expr]` |
+| `expr,s` `(expr,s),y` | Stack-relative (65C816) |
+| `expr, expr` | `BBRn`/`BBSn`: zero-page address and branch target. `MVN`/`MVP`: source bank and destination bank |
 
 Blanks around commas and parentheses do not matter. An operand counts as parenthesized only when its opening parenthesis closes at its last character: `lda (2)+(3)` loads from address 5.
 
-### Zero page or absolute
+### The size of an address
 
-An address operand takes the zero-page form when its value is known and below `$100` at the point of use, and the instruction has such a form. Otherwise it takes the absolute form. This has two consequences:
+An address operand takes the zero-page form when its value is known and below `$100` at the point of use, and the instruction has such a form. Otherwise it takes the absolute form. A label defined further down in the source is therefore always addressed in absolute form, even if it turns out to lie in the zero page. Define zero-page symbols before their first use. This also holds behind `<` and `>`: `lda <later` addresses the right byte, in absolute form.
 
-- A label defined further down in the source is always addressed in absolute form, even if it turns out to lie in the zero page. Define zero-page symbols before their first use. This also holds behind `<` and `>`: `lda <later` addresses the right byte, in absolute form.
-- An address below `$100` cannot be forced into the absolute form.
+A prefix in front of the expression forces the size instead: `z:` the zero-page form, `a:` the absolute form and, on the 65C816, `f:` the long form. `lda a:$12` is the three-byte instruction.
 
 ### Branches
 
-A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach an address at the other end.
+A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach an address at the other end. On the 65C816 it wraps within its bank, and `brl` and `per` reach the whole bank.
 
 ### Directives
 
@@ -124,7 +130,9 @@ A branch reaches 127 bytes forward and 128 back from the instruction that follow
 | `name = expr`, `name equ expr` | Define an equate |
 | `.byte` / `.dc.b` | Data, one byte per value; a `"string"` emits its bytes |
 | `.word` / `.dw` / `.dc.w` | Data, two bytes per value, low byte first |
+| `.faraddr` | Data, three bytes per value, low byte first |
 | `.long` / `.dc.l` | Data, four bytes per value, low byte first |
+| `.a8`, `.a16`, `.i8`, `.i16` | Width of the accumulator and of the index registers (65C816) |
 | `.ds count[, fill]` / `.block` | Emit `count` bytes of `fill` (default 0) |
 | `.incbin "FILE"` | Insert a file's bytes |
 | `.include "FILE"` | Process another source file in place |
@@ -144,6 +152,34 @@ Data values are unsigned and must fit their size: `.byte` takes 0 to 255. String
 ### Conditionals
 
 Of the branches of a conditional, the first whose condition holds is assembled, or the `.else` branch if none does. Every other branch is skipped without being read: nothing in it is parsed, defined or included. The conditions after the one that held are not evaluated either.
+
+### The 65C816
+
+**Register widths.** An immediate operand is as wide as the register it is for: one byte or two for `lda #`, depending on the M flag, and likewise for `ldx #` and the X flag. The assembler cannot see the flags, so the source states them. `.a8` and `.a16` set the width of the accumulator for the lines that follow, `.i8` and `.i16` that of the index registers. Both are 8 bits at the start and after every `.setcpu`. The assembler does not follow `rep` and `sep`:
+
+```
+        rep #$30        ; the CPU now has 16-bit registers
+        .a16            ; and the assembler is told so
+        .i16
+        lda #$1234
+        sep #$20
+        .a8
+        lda #$12
+```
+
+`rep`, `sep`, `cop` and `wdm` always take one byte.
+
+**Banks.** An address has 24 bits, of which the top eight are the bank. The location counter carries the bank, which only `.org` (or `--origin`) sets; within its bank it runs and wraps as on the other levels. All bytes of a program lie in one bank, so an image never exceeds 64K. A label has its full 24-bit address as its value.
+
+**Addresses in the bank of the code.** An address up to `$FFFF` is an address within a bank, whichever the CPU uses. A larger one names its bank:
+
+- In the bank of the instruction it takes the absolute form, with the bank byte dropped. For `jmp`, `jsr` and branches that is exact, because they stay in the program bank. For data it assumes that the data bank register holds the program bank.
+- In another bank it takes the long form where the instruction has one (`lda $7e0010`). Where it has none (`stz`, `ldx`, `jsr`), it is an error.
+- `f:` forces the long form and `a:` the absolute one, with the bank byte dropped whatever it is.
+- A reference to a label further down is laid out in the absolute form, like on the other levels. If the label then lies in another bank, that is an error that names the prefixes.
+- The vector of `jmp (expr)` and `jml [expr]` is read from bank zero. It has to be an address up to `$FFFF`.
+
+**Other forms.** `jml` is `jmp` with a long target, and `jmp` assembles it as well when the target is in another bank or in brackets. `mvn` and `mvp` take the source bank first and the destination bank second, each as a byte value with or without `#`; the destination is the first operand byte in the encoding. `brk` is one byte, as on the other levels.
 
 ### Local labels
 
@@ -198,7 +234,7 @@ Everything else (operands, data values, `.org`, `.ds`) can use labels. `.org` an
 
 These hold whatever the source contains:
 
-- The location counter cannot pass `$10000`, and a program cannot emit more than 64K bytes.
+- The location counter cannot pass `$10000`, or the end of its bank on the 65C816, and a program cannot emit more than 64K bytes.
 - A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes, and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line, and each use of a local label counts the length of its scope's name.
 - Conditionals, repeats, macro calls and includes nest at most 64 deep in total; macro calls at most 32 and includes at most 16 among them.
 - Parentheses and unary operators in an expression nest at most 64 deep.
@@ -211,6 +247,7 @@ Within these limits the assembler needs less than a gigabyte of memory and a few
 - The character literals `';'` and `','`, which the comment and argument splitting take for a comment and a separator, and `'"'` in a line that also has a comment or a string. Use the numeric code.
 - Escapes in strings, and strings containing `"`.
 - Anonymous labels (`:`, `:+`, `:-`) and comparison operators.
+- On the 65C816: following `rep`/`sep` automatically, a declared data bank or direct page, and programs that span more than one bank.
 
 ## Disassembler (mos65xx-disasm)
 
@@ -240,7 +277,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 |--------|-------------|
 | `input` | Binary image to disassemble; `-` reads stdin |
 | `-o, --output FILE` | Output file; default and `-`: stdout |
-| `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`) |
+| `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`); with a bank byte on the 65C816 |
 | `-c, --cpu NAME` | CPU level (default `6502`) |
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
 | `--source` | Emit assembler source instead of a listing |
@@ -250,17 +287,24 @@ Decoding is linear from the first byte to the last. There is no control-flow tra
 
 Branch targets that fall on a decoded line get a generated label (`L0034`). A branch to anywhere else keeps its target as an address.
 
+### The 65C816
+
+An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses are printed with it. A ROM larger than 64K has to be cut into its banks first.
+
+The length of an immediate operand depends on register widths that only the running program knows. The disassembler assumes 8-bit registers at the first byte and follows every `rep` and `sep` in the order of the image, not in the order of execution. Where code is entered with other widths than the lines above it left, the instructions there are decoded wrongly until the decoding falls back into step. The listing shows this as implausible instructions; nothing marks it. In `--source` mode the assumed widths are written out as `.a8`/`.a16`/`.i8`/`.i16` wherever they change, so the source still assembles back to the image.
+
 ### Bytes printed as data
 
 A line is printed as `.byte` whenever its instruction form would not assemble back to the same bytes:
 
 - the opcode is not defined at the CPU level, or the image ends in the middle of the instruction;
-- the opcode is a second encoding of an instruction that has a preferred one (`$EB` is `sbc #` like `$E9`; `jam` has twelve opcodes);
-- the operand is an absolute address below `$100` and the instruction also has a zero-page form, which the assembler would pick for that value.
+- the opcode is a second encoding of an instruction that has a preferred one (`$EB` is `sbc #` like `$E9`; `jam` has twelve opcodes).
+
+An operand whose value alone would make the assembler pick another size carries the prefix that keeps its own: `lda a:$0012` for an absolute address below `$100`, `lda f:$001234` for a long address the assembler would shorten.
 
 ### Symbol File Format
 
-One entry per line, either `address name` or `name = address`. Addresses accept `$hex`, `0xhex`, or decimal, up to `$FFFF`. Blank lines and lines starting with `#` or `;` are ignored.
+One entry per line, either `address name` or `name = address`. Addresses accept `$hex`, `0xhex`, or decimal, up to `$FFFF`, or up to `$FFFFFF` on the 65C816. Blank lines and lines starting with `#` or `;` are ignored.
 
 ```
 $1000 main
@@ -272,7 +316,7 @@ A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`),
 
 A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
 
-`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
+`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is an address of the CPU level the source ends at. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
 
 ## Library Usage
 
@@ -286,8 +330,7 @@ let mut asm = Assembler::new(Cpu::M65C02, 0xC000);
 asm.assemble("main.s", "    lda #1\n    sta $0200\n").unwrap();
 let image = generate_binary(&asm.result.runs).unwrap();
 
-let mut dis = Disassembler::new(image, 0xC000).unwrap();
-dis.set_cpu(Cpu::M65C02);
+let dis = Disassembler::new(image, 0xC000, Cpu::M65C02).unwrap();
 print!("{}", dis.source());
 ```
 
@@ -302,9 +345,9 @@ cargo test
 ```
 
 - Unit tests in every crate.
-- Opcode listings for five CPU variants in `crates/mos65xx-asm/tests/goldens/`: each `.s` must assemble to its `.ref`. These files come from another project and have their own license; see the `README.md` in that directory.
+- Opcode listings for six CPU variants in `crates/mos65xx-asm/tests/goldens/`: each `.s` must assemble to its `.ref`. Five of them come from another project and have their own license; see the `README.md` in that directory.
 - `crates/mos65xx-asm/tests/includes.rs`: `.include` and `.incbin` against real files.
-- `crates/mos65xx-disasm/tests/roundtrip.rs`: every opcode at every CPU level with operands on the boundaries of the assembler's mode selection, pseudo-random images, and images with given names must survive disassembly and reassembly unchanged, at the same address.
+- `crates/mos65xx-disasm/tests/roundtrip.rs`: every opcode at every CPU level with operands on the boundaries of the assembler's mode selection, on the 65C816 in three banks and with every combination of register widths, pseudo-random images, and images with given names must survive disassembly and reassembly unchanged, at the same address.
 - `crates/mos65xx-cli/tests/cli.rs`: both binaries as processes, with files, pipes and exit codes.
 
 ### Fuzzing
@@ -321,4 +364,4 @@ The fuzzer's default input size is a few kilobytes. Limits that only a larger so
 
 ## License
 
-MIT, see `LICENSE`. The opcode listings under `crates/mos65xx-asm/tests/goldens/` are third-party files under the zlib license; the notice is in that directory.
+MIT, see `LICENSE`. The opcode listings under `crates/mos65xx-asm/tests/goldens/`, except the one for the 65C816, are third-party files under the zlib license; the notice is in that directory.

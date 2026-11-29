@@ -7,7 +7,7 @@
 //! 65xx variants, and the error types plus line/token helpers are shared
 //! utilities.
 //!
-//! Every 65xx instruction is one opcode byte followed by zero to two
+//! Every 65xx instruction is one opcode byte followed by zero to three
 //! operand bytes, so the opcode table is a flat 256-slot array per CPU
 //! level.
 //!

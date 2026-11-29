@@ -6,18 +6,31 @@
 //! win over the generated names. Decoding is linear: there is no
 //! control-flow tracing, so data between code is decoded as instructions.
 //!
-//! Every line reassembles to the bytes it was decoded from. An instruction
-//! the assembler would encode differently is therefore printed as `.byte`
-//! data: an opcode in a non-canonical alias slot, and an absolute operand
-//! below `$100` where the mnemonic also has a zero-page form (the
-//! assembler picks the shorter form for such a value).
+//! Every line reassembles to the bytes it was decoded from. An opcode in a
+//! non-canonical alias slot is therefore printed as `.byte` data, and an
+//! address operand whose value alone would make the assembler pick another
+//! size carries the prefix that forces its own (`lda a:$0012`).
 //! [`Disassembler::source`] renders the lines as a complete source file.
+//!
+//! # The 65816
+//!
+//! An image lies in one bank: the origin carries the bank byte, and
+//! addresses and branch targets are printed with it.
+//!
+//! The length of an immediate operand depends on the register widths,
+//! which are state of the running program. The disassembler assumes 8-bit
+//! registers at the start and follows `REP` and `SEP` in the order of the
+//! image, not in the order of execution. Where code reaches a place with
+//! other widths than the lines above left, the decoding there is off until
+//! the next instruction boundary happens to fit. The lines still assemble
+//! back, because [`Disassembler::source`] states the assumed widths with
+//! `.a8`/`.a16`/`.i8`/`.i16` wherever they change.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write};
 
 use mos65xx_core::Cpu;
-use mos65xx_core::opcodes::{Mode, canonical_opcode};
+use mos65xx_core::opcodes::{Widths, auto_size, canonical_opcode};
 use mos65xx_core::tokens::is_symbol_name;
 
 use crate::decoder::{Decoded, decode, format_operand};
@@ -25,8 +38,11 @@ use crate::decoder::{Decoded, decode, format_operand};
 /// Why an image or a label was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The image does not fit between its origin and `$FFFF`.
-    OutOfAddressSpace { origin: u16, len: usize },
+    /// The image does not fit between its origin and the end of its bank.
+    OutOfAddressSpace { origin: u32, len: usize },
+    /// The CPU level has no such address: above `$FFFF`, or above
+    /// `$FFFFFF` on the 65816.
+    NoSuchAddress { address: u32, cpu: Cpu },
     /// The name is not one the assembler accepts for a symbol.
     InvalidName(String),
     /// The name is already given to another address.
@@ -36,10 +52,19 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::OutOfAddressSpace { origin, len } if *origin > 0xFFFF => write!(
+                f,
+                "{len} bytes at {} do not fit the 64K of their bank",
+                address(*origin)
+            ),
             Error::OutOfAddressSpace { origin, len } => write!(
                 f,
-                "{len} bytes at ${origin:04x} do not fit the 64K address space"
+                "{len} bytes at {} do not fit the 64K address space",
+                address(*origin)
             ),
+            Error::NoSuchAddress { address: a, cpu } => {
+                write!(f, "the {cpu} has no address {}", address(*a))
+            }
             Error::InvalidName(name) => write!(f, "`{name}` is not a valid symbol name"),
             Error::DuplicateName(name) => write!(f, "the name `{name}` is used twice"),
         }
@@ -48,8 +73,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// An address as the assembler reads it: four hex digits, or six with a
+/// bank byte.
+pub fn address(addr: u32) -> String {
+    match addr {
+        0..=0xFFFF => format!("${addr:04x}"),
+        _ => format!("${addr:06x}"),
+    }
+}
+
 /// One line of disassembler output.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DisassembledLine {
     pub address: u32,
     pub raw_bytes: Vec<u8>,
@@ -62,6 +97,9 @@ pub struct DisassembledLine {
     pub label: Option<String>,
     /// Branch target of this line, if it branches.
     pub target: Option<u32>,
+    /// The register widths the line was decoded with (65816). The
+    /// assembler has to be told when they differ from the line before.
+    pub widths: Widths,
 }
 
 /// A linear disassembler over one image.
@@ -71,7 +109,7 @@ pub struct DisassembledLine {
 /// value of this type.
 pub struct Disassembler {
     data: Vec<u8>,
-    origin: u16,
+    origin: u32,
     cpu: Cpu,
     /// Given names, keyed by address.
     labels: BTreeMap<u32, String>,
@@ -80,10 +118,17 @@ pub struct Disassembler {
 }
 
 impl Disassembler {
-    /// A disassembler for `data` loaded at `origin`, at the 6502 level.
-    /// The image has to end at `$FFFF` or below.
-    pub fn new(data: Vec<u8>, origin: u16) -> Result<Self, Error> {
-        if usize::from(origin) + data.len() > 0x1_0000 {
+    /// A disassembler for `data` loaded at `origin`, decoded at the level
+    /// `cpu`. The origin has to be an address of that CPU, and the image
+    /// has to end at `$FFFF` of its bank or below.
+    pub fn new(data: Vec<u8>, origin: u32, cpu: Cpu) -> Result<Self, Error> {
+        if origin > cpu.max_address() {
+            return Err(Error::NoSuchAddress {
+                address: origin,
+                cpu,
+            });
+        }
+        if (origin & 0xFFFF) as usize + data.len() > 0x1_0000 {
             return Err(Error::OutOfAddressSpace {
                 origin,
                 len: data.len(),
@@ -92,25 +137,27 @@ impl Disassembler {
         Ok(Self {
             data,
             origin,
-            cpu: Cpu::M6502,
+            cpu,
             labels: BTreeMap::new(),
             names: HashSet::new(),
         })
     }
 
-    pub fn set_cpu(&mut self, cpu: Cpu) {
-        self.cpu = cpu;
-    }
-
     /// Name an address. The name wins over a generated one, is defined on
     /// the line it falls on and is used for branches to it. Naming an
     /// address again replaces its name. A name has to be a symbol name the
-    /// assembler accepts, and no two addresses can share one.
-    pub fn add_label(&mut self, addr: u16, name: &str) -> Result<(), Error> {
+    /// assembler accepts, no two addresses can share one, and the address
+    /// has to be one the CPU level has.
+    pub fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error> {
+        if addr > self.cpu.max_address() {
+            return Err(Error::NoSuchAddress {
+                address: addr,
+                cpu: self.cpu,
+            });
+        }
         if !is_symbol_name(name) {
             return Err(Error::InvalidName(name.to_string()));
         }
-        let addr = u32::from(addr);
         if self.labels.get(&addr).is_some_and(|old| old == name) {
             return Ok(());
         }
@@ -132,7 +179,7 @@ impl Disassembler {
         // reassembles).
         let mut starts: Vec<u32> = Vec::new();
         let mut targets: Vec<u32> = Vec::new();
-        self.scan(|_, addr, d| {
+        self.scan(|_, addr, _, d| {
             starts.push(addr);
             targets.extend(d.and_then(|d| d.target));
         });
@@ -140,7 +187,7 @@ impl Disassembler {
         // Pass 2: emit the lines.
         let mut names: BTreeMap<u32, String> = BTreeMap::new();
         for t in targets {
-            let generated = format!("L{t:04x}");
+            let generated = format!("L{}", &address(t)[1..]);
             // A given name of the same spelling belongs to another address.
             if starts.binary_search(&t).is_ok() && !self.names.contains(&generated) {
                 names.insert(t, generated);
@@ -148,7 +195,7 @@ impl Disassembler {
         }
         names.extend(self.labels.clone());
         let mut lines: Vec<DisassembledLine> = Vec::new();
-        self.scan(|off, addr, d| {
+        self.scan(|off, addr, widths, d| {
             let label = names.get(&addr).cloned();
             let as_bytes = |bytes: &[u8]| {
                 let list: Vec<String> = bytes.iter().map(|b| format!("${b:02x}")).collect();
@@ -156,18 +203,14 @@ impl Disassembler {
             };
             lines.push(match d {
                 Some(dec) if self.reassembles(&dec) => {
-                    let resolve = |t: u32| {
-                        names
-                            .get(&t)
-                            .cloned()
-                            .unwrap_or_else(|| format!("${t:04x}"))
-                    };
+                    let resolve = |t: u32| names.get(&t).cloned().unwrap_or_else(|| address(t));
                     DisassembledLine {
                         address: addr,
-                        text: line_text(&dec, &resolve),
+                        text: self.line_text(&dec, &resolve),
                         label,
                         target: dec.target,
                         raw_bytes: dec.bytes,
+                        widths,
                     }
                 }
                 Some(dec) => DisassembledLine {
@@ -176,6 +219,7 @@ impl Disassembler {
                     label,
                     target: None,
                     raw_bytes: dec.bytes,
+                    widths,
                 },
                 None => DisassembledLine {
                     address: addr,
@@ -183,26 +227,43 @@ impl Disassembler {
                     label,
                     target: None,
                     raw_bytes: vec![self.data[off]],
+                    widths,
                 },
             });
         });
         lines
     }
 
-    /// Whether the assembler encodes the printed form of `d` back to the
-    /// same bytes.
+    /// Whether the assembler encodes the mnemonic and mode of `d` back to
+    /// the same opcode.
     fn reassembles(&self, d: &Decoded) -> bool {
-        if canonical_opcode(self.cpu, d.mnemonic, d.mode) != Some(d.opcode) {
-            return false;
-        }
-        let zero_page = match d.mode {
-            Mode::Absolute => Mode::Zeropage,
-            Mode::AbsoluteX => Mode::ZeropageX,
-            Mode::AbsoluteY => Mode::ZeropageY,
-            _ => return true,
+        canonical_opcode(self.cpu, d.mnemonic, d.mode) == Some(d.opcode)
+    }
+
+    /// The prefix the address operand of `d` needs to keep its size: none
+    /// when the assembler picks that size for the value anyway.
+    fn size_prefix(&self, d: &Decoded) -> &'static str {
+        let Some((family, size)) = d.mode.sizes() else {
+            return "";
         };
-        // A high byte of zero makes the value fit the zero-page form.
-        d.bytes[2] != 0 || canonical_opcode(self.cpu, d.mnemonic, zero_page).is_none()
+        let has = family
+            .map(|mode| mode.is_some_and(|m| canonical_opcode(self.cpu, d.mnemonic, m).is_some()));
+        let value = d.bytes[1..]
+            .iter()
+            .rev()
+            .fold(0, |value, byte| value << 8 | i64::from(*byte));
+        if auto_size(value, d.addr, has) == size {
+            ""
+        } else {
+            size.prefix()
+        }
+    }
+
+    fn line_text(&self, d: &Decoded, resolve: &dyn Fn(u32) -> String) -> String {
+        match format_operand(d, resolve) {
+            Some(operand) => format!("{} {}{}", d.mnemonic, self.size_prefix(d), operand),
+            None => d.mnemonic.to_string(),
+        }
     }
 
     /// The given names that no line of `lines` carries, with their
@@ -218,16 +279,26 @@ impl Disassembler {
 
     /// Render the image as assembler source: an `.org` line, an equate for
     /// every given name that no line carries (a branch may still refer to
-    /// it), then labels in column one and instructions indented.
+    /// it), then labels in column one and instructions indented, with a
+    /// width directive wherever the assumed register widths change.
     /// Assembling the result for the same CPU level reproduces the image
     /// byte for byte, at the same address.
     pub fn source(&self) -> String {
         let lines = self.disassemble();
-        let mut out = format!(".org ${:04x}\n", self.origin);
+        let mut out = format!(".org {}\n", address(self.origin));
         for (addr, name) in self.unplaced_labels(&lines) {
-            let _ = writeln!(out, "{name} = ${addr:04x}");
+            let _ = writeln!(out, "{name} = {}", address(addr));
         }
+        // The assembler starts with 8-bit registers, like the decoding.
+        let mut widths = Widths::default();
         for line in &lines {
+            if line.widths.a16 != widths.a16 {
+                let _ = writeln!(out, "        .a{}", if line.widths.a16 { 16 } else { 8 });
+            }
+            if line.widths.x16 != widths.x16 {
+                let _ = writeln!(out, "        .i{}", if line.widths.x16 { 16 } else { 8 });
+            }
+            widths = line.widths;
             if let Some(label) = &line.label {
                 let _ = writeln!(out, "{label}:");
             }
@@ -236,26 +307,28 @@ impl Disassembler {
         out
     }
 
-    /// Walk the image, calling `f(offset, addr, Some(decoded))` for each
-    /// instruction and `f(offset, addr, None)` for each byte the CPU level
-    /// does not define.
-    fn scan(&self, mut f: impl FnMut(usize, u32, Option<Decoded>)) {
+    /// Walk the image, calling `f(offset, addr, widths, Some(decoded))` for
+    /// each instruction and `f(offset, addr, widths, None)` for each byte
+    /// the CPU level does not define. `widths` are the register widths
+    /// assumed at that place: 8 bits at the start, then whatever the `REP`
+    /// and `SEP` instructions above it leave.
+    fn scan(&self, mut f: impl FnMut(usize, u32, Widths, Option<Decoded>)) {
         let mut off = 0;
+        let mut widths = Widths::default();
         while off < self.data.len() {
-            // The constructor checked that this stays within 16 bits.
-            let addr = u32::from(self.origin) + off as u32;
-            let decoded = decode(&self.data, off, addr, self.cpu);
+            // The constructor checked that this stays within the bank.
+            let addr = self.origin + off as u32;
+            let decoded = decode(&self.data, off, addr, self.cpu, widths);
             let len = decoded.as_ref().map_or(1, |d| d.bytes.len());
-            f(off, addr, decoded);
+            let after = match &decoded {
+                Some(d) if d.mnemonic == "rep" => widths.after(false, d.bytes[1]),
+                Some(d) if d.mnemonic == "sep" => widths.after(true, d.bytes[1]),
+                _ => widths,
+            };
+            f(off, addr, widths, decoded);
+            widths = after;
             off += len;
         }
-    }
-}
-
-fn line_text(d: &Decoded, resolve: &dyn Fn(u32) -> String) -> String {
-    match format_operand(d, resolve) {
-        Some(operand) => format!("{} {}", d.mnemonic, operand),
-        None => d.mnemonic.to_string(),
     }
 }
 
@@ -263,10 +336,8 @@ fn line_text(d: &Decoded, resolve: &dyn Fn(u32) -> String) -> String {
 mod tests {
     use super::*;
 
-    fn dis(data: &[u8], origin: u16, cpu: Cpu) -> Disassembler {
-        let mut dis = Disassembler::new(data.to_vec(), origin).unwrap();
-        dis.set_cpu(cpu);
-        dis
+    fn dis(data: &[u8], origin: u32, cpu: Cpu) -> Disassembler {
+        Disassembler::new(data.to_vec(), origin, cpu).unwrap()
     }
 
     fn texts(dis: &Disassembler) -> Vec<String> {
@@ -335,14 +406,25 @@ mod tests {
 
     #[test]
     fn the_image_has_to_fit_the_address_space() {
-        assert!(Disassembler::new(vec![0; 0x1_0000], 0).is_ok());
-        assert!(Disassembler::new(vec![0; 2], 0xFFFE).is_ok());
+        let new = |len: usize, origin: u32, cpu: Cpu| Disassembler::new(vec![0; len], origin, cpu);
+        assert!(new(0x1_0000, 0, Cpu::M6502).is_ok());
+        assert!(new(2, 0xFFFE, Cpu::M6502).is_ok());
         assert_eq!(
-            Disassembler::new(vec![0; 2], 0xFFFF).err(),
+            new(2, 0xFFFF, Cpu::M6502).err(),
             Some(Error::OutOfAddressSpace {
                 origin: 0xFFFF,
                 len: 2
             })
+        );
+        // Only the 65816 has banks, and an image stays in its own.
+        let e = new(1, 0x01_0000, Cpu::M65C02).err().unwrap();
+        assert_eq!(e.to_string(), "the 65c02 has no address $010000");
+        assert!(new(0x1_0000, 0xFF_0000, Cpu::M65816).is_ok());
+        assert!(new(1, 0x100_0000, Cpu::M65816).is_err());
+        let e = new(2, 0x01_FFFF, Cpu::M65816).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "2 bytes at $01ffff do not fit the 64K of their bank"
         );
         // The last bytes of the address space keep their own values.
         let d = dis(&[0x02, 0x03, 0x04], 0xFFFD, Cpu::M6502);
@@ -360,15 +442,96 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_absolute_operand_stays_data() {
+    fn an_operand_keeps_its_size() {
         // LDA $0012 (absolute): printed as `lda $0012` it would reassemble
         // to the zero-page form. LDA $0012,Y has no zero-page form and is
         // safe; so is any address of $100 and above.
         let data = [0xAD, 0x12, 0x00, 0xB9, 0x12, 0x00, 0xAD, 0x00, 0x01];
         assert_eq!(
             texts(&dis(&data, 0, Cpu::M6502)),
-            [".byte $ad,$12,$00", "lda $0012,y", "lda $0100"]
+            ["lda a:$0012", "lda $0012,y", "lda $0100"]
         );
+        // A long operand needs its prefix where the value alone means the
+        // zero page, an absolute address or the bank of the code.
+        let data = [
+            0xAF, 0x12, 0x00, 0x00, 0xAF, 0x34, 0x12, 0x00, 0xAF, 0x34, 0x12, 0x01, 0xBF, 0x34,
+            0x12, 0x7E, 0x5C, 0x34, 0x12, 0x00, 0x22, 0x34, 0x12, 0x01,
+        ];
+        assert_eq!(
+            texts(&dis(&data, 0x01_8000, Cpu::M65816)),
+            [
+                "lda f:$000012",
+                "lda f:$001234",
+                "lda f:$011234",
+                "lda $7e1234,x",
+                "jml $001234",
+                "jsl $011234"
+            ]
+        );
+    }
+
+    #[test]
+    fn register_widths_follow_rep_and_sep() {
+        // REP #$30; LDA #$1234; LDX #$5678; SEP #$20; LDA #$12; LDY #$5678
+        let data = [
+            0xC2, 0x30, 0xA9, 0x34, 0x12, 0xA2, 0x78, 0x56, 0xE2, 0x20, 0xA9, 0x12, 0xA0, 0x78,
+            0x56,
+        ];
+        let d = dis(&data, 0x00_8000, Cpu::M65816);
+        assert_eq!(
+            texts(&d),
+            [
+                "rep #$30",
+                "lda #$1234",
+                "ldx #$5678",
+                "sep #$20",
+                "lda #$12",
+                "ldy #$5678"
+            ]
+        );
+        assert_eq!(
+            d.source(),
+            "\
+.org $8000
+        rep #$30
+        .a16
+        .i16
+        lda #$1234
+        ldx #$5678
+        sep #$20
+        .a8
+        lda #$12
+        ldy #$5678
+"
+        );
+    }
+
+    #[test]
+    fn a_bank_is_part_of_every_address() {
+        // BNE to itself, BRL to the start, and a branch out of the image.
+        let data = [0xD0, 0xFE, 0x82, 0xFB, 0xFF, 0x80, 0x10];
+        let mut d = dis(&data, 0x01_8000, Cpu::M65816);
+        d.add_label(0x7E_0000, "ram").unwrap();
+        assert_eq!(
+            d.source(),
+            "\
+.org $018000
+ram = $7e0000
+L018000:
+        bne L018000
+        brl L018000
+        bra $018017
+"
+        );
+        assert_eq!(
+            d.add_label(0x100_0000, "far"),
+            Err(Error::NoSuchAddress {
+                address: 0x100_0000,
+                cpu: Cpu::M65816
+            })
+        );
+        let mut narrow = dis(&[0xEA], 0, Cpu::M6502);
+        assert!(narrow.add_label(0x1_0000, "far").is_err());
     }
 
     #[test]

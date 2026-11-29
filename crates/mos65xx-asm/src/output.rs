@@ -6,15 +6,26 @@
 //! memory); the load address is not part of the file. The record formats
 //! carry addresses and emit only written bytes.
 //!
-//! The 65xx space is 16-bit, so the record formats use 16-bit address
-//! records only, and every address is validated to fit before encoding.
-//! Two runs that overlap are an error in every format. Every record ends
-//! with a line feed, the last one included.
+//! An image lies in one 64K bank. In bank zero, the whole address space
+//! of every level but the 65816, the record formats use their 16-bit
+//! address records. In another bank the S-Records carry 24-bit addresses
+//! (`S2`/`S8`), and the Intel Hex file starts with an extended linear
+//! address record that names the bank. Every address is validated before
+//! encoding. Two runs that overlap are an error in every format. Every
+//! record ends with a line feed, the last one included.
 
 use crate::assembler::Run;
 
 /// Gaps between emitted runs are filled with this byte in the flat image.
 pub const GAP_FILL: u8 = 0xFF;
+
+/// An address for a diagnostic: four hex digits, or six with a bank byte.
+pub(crate) fn address(addr: u32) -> String {
+    match addr {
+        0..=0xFFFF => format!("${addr:04X}"),
+        _ => format!("${addr:06X}"),
+    }
+}
 
 /// Build the flat image for `runs`: from the lowest emitted address to the
 /// highest, gaps filled with [`GAP_FILL`]. No output yields an empty image.
@@ -33,8 +44,9 @@ pub fn generate_binary(runs: &[Run]) -> Result<Vec<u8>, String> {
 
 /// Consecutive non-empty runs (next `pc` == previous end) are merged into
 /// one block, sorted by address, so dense code yields a record per 32/16
-/// bytes instead of one per source statement. Overlapping runs and bytes
-/// beyond `$FFFF` are errors.
+/// bytes instead of one per source statement. Overlapping runs, a run
+/// that passes the end of its bank or of the 24-bit address space, and
+/// runs in more than one bank are errors.
 fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let mut sorted: Vec<(u32, &Vec<u8>)> = runs
         .iter()
@@ -44,15 +56,29 @@ fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     sorted.sort_by_key(|&(pc, _)| pc);
     let mut blocks: Vec<(u32, Vec<u8>)> = Vec::new();
     for (pc, bytes) in sorted {
-        if u64::from(pc) + bytes.len() as u64 > 0x1_0000 {
-            return Err(format!("bytes at ${pc:04X} do not fit in 16 bits"));
+        if pc > 0xFF_FFFF || u64::from(pc & 0xFFFF) + bytes.len() as u64 > 0x1_0000 {
+            return Err(format!(
+                "bytes at {} do not fit in the 64K of their bank",
+                address(pc)
+            ));
         }
-        // Both ends fit 16 bits from here on, so the sums cannot overflow.
+        if let Some((first, _)) = blocks.first()
+            && first >> 16 != pc >> 16
+        {
+            return Err(format!(
+                "bytes in bank ${:02X} and in bank ${:02X}: an image holds one bank",
+                first >> 16,
+                pc >> 16
+            ));
+        }
+        // Both ends fit 24 bits from here on, so the sums cannot overflow.
         if let Some((start, last)) = blocks.last_mut() {
             let last_end = *start + last.len() as u32;
             if pc < last_end {
                 return Err(format!(
-                    "bytes at ${pc:04X} overlap earlier output (previous span ended at ${last_end:04X})"
+                    "bytes at {} overlap earlier output (previous span ended at {})",
+                    address(pc),
+                    address(last_end)
                 ));
             }
             if pc == last_end {
@@ -67,11 +93,21 @@ fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
 
 /// Motorola S-Record: an `S0` header carrying `name` (cut to 252 bytes),
 /// `S1` data records of at most 32 data bytes, and an `S9` termination
-/// record with the program start address.
+/// record with the program start address. With an address above `$FFFF`
+/// in play, the data records are `S2` and the termination record is `S8`,
+/// both with 24-bit addresses.
 pub fn generate_srecord(runs: &[Run], name: &str, start: u32) -> Result<String, String> {
     let blocks = merged_blocks(runs)?;
-    let start = u16::try_from(start)
-        .map_err(|_| format!("start address ${start:04X} does not fit in 16 bits"))?;
+    if start > 0xFF_FFFF {
+        return Err(format!(
+            "start address {} does not fit in 24 bits",
+            address(start)
+        ));
+    }
+    let wide = start > 0xFFFF || blocks.iter().any(|(pc, _)| *pc > 0xFFFF);
+    // The address field: the low two or three bytes, most significant first.
+    let address = |addr: u32| addr.to_be_bytes()[if wide { 1 } else { 2 }..].to_vec();
+    let (data, termination) = if wide { ('2', '8') } else { ('1', '9') };
 
     let mut header = vec![0u8, 0];
     header.extend_from_slice(&name.as_bytes()[..name.len().min(252)]);
@@ -80,13 +116,12 @@ pub fn generate_srecord(runs: &[Run], name: &str, start: u32) -> Result<String, 
     const MAX_DATA_PER_RECORD: usize = 32;
     for (pc, bytes) in &blocks {
         for (i, chunk) in bytes.chunks(MAX_DATA_PER_RECORD).enumerate() {
-            let addr = (pc + (i * MAX_DATA_PER_RECORD) as u32) as u16;
-            let mut payload = addr.to_be_bytes().to_vec();
+            let mut payload = address(pc + (i * MAX_DATA_PER_RECORD) as u32);
             payload.extend_from_slice(chunk);
-            out.push_str(&srec_record('1', &payload));
+            out.push_str(&srec_record(data, &payload));
         }
     }
-    out.push_str(&srec_record('9', &start.to_be_bytes()));
+    out.push_str(&srec_record(termination, &address(start)));
     Ok(out)
 }
 
@@ -106,11 +141,16 @@ fn srec_record(kind: char, payload: &[u8]) -> String {
 }
 
 /// Intel Hex: type-00 data records of at most 16 bytes, followed by the
-/// end-of-file record. No extended-address records: the 65xx space is
-/// 16-bit.
+/// end-of-file record. An image in a bank other than zero starts with a
+/// type-04 extended linear address record that carries the bank.
 pub fn generate_intel_hex(runs: &[Run]) -> Result<String, String> {
     let blocks = merged_blocks(runs)?;
     let mut out = String::new();
+    if let Some(bank) = blocks.first().map(|(pc, _)| (pc >> 16) as u16)
+        && bank != 0
+    {
+        out.push_str(&hex_record(0, 0x04, &bank.to_be_bytes()));
+    }
     const MAX_DATA_PER_RECORD: usize = 16;
     for (pc, bytes) in &blocks {
         for (i, chunk) in bytes.chunks(MAX_DATA_PER_RECORD).enumerate() {
@@ -203,15 +243,42 @@ mod tests {
     #[test]
     fn addresses_beyond_16_bits_are_errors() {
         for rs in [
+            // Past the end of a bank, beyond 24 bits, and in two banks.
             vec![at(0xFFFF, &[1, 2])],
-            vec![at(0x1_0000, &[1])],
+            vec![at(0x01_FFFF, &[1, 2])],
+            vec![at(0x100_0000, &[1])],
             vec![at(u32::MAX, &[1, 2]), at(u32::MAX, &[3])],
+            vec![at(0x8000, &[1]), at(0x01_8000, &[2])],
         ] {
             assert!(generate_binary(&rs).is_err());
             assert!(generate_srecord(&rs, "t", 0).is_err());
             assert!(generate_intel_hex(&rs).is_err());
         }
-        assert!(generate_srecord(&runs(), "t", 0x1_0000).is_err());
+        assert!(generate_srecord(&runs(), "t", 0x100_0000).is_err());
+    }
+
+    #[test]
+    fn a_bank_other_than_zero_uses_24_bit_addresses() {
+        let rs = [at(0x01_8000, &[0xA9, 0x12]), at(0x01_8010, &[0x60])];
+        // The flat image is the same whatever the bank.
+        let mut image = vec![0xA9, 0x12];
+        image.resize(16, GAP_FILL);
+        image.push(0x60);
+        assert_eq!(generate_binary(&rs).unwrap(), image);
+        assert_eq!(
+            generate_srecord(&rs, "t", 0x01_8000).unwrap(),
+            "S00400007487\nS206018000A912BD\nS2050180106009\nS8040180007A\n"
+        );
+        assert_eq!(
+            generate_intel_hex(&rs).unwrap(),
+            ":020000040001F9\n:02800000A912C3\n:01801000600F\n:00000001FF\n"
+        );
+        // An image in bank zero with a start address in another bank.
+        let srec = generate_srecord(&runs(), "t", 0x01_0000).unwrap();
+        assert!(
+            srec.contains("\nS2") && srec.ends_with("S804010000FA\n"),
+            "{srec}"
+        );
     }
 
     #[test]

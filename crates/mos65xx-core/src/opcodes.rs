@@ -7,6 +7,9 @@
 //!   instructions and `STP`/`WAI`. It contains every `M6502` entry.
 //! * `M6502X` (256 opcodes): the NMOS 6502 set plus its undocumented
 //!   opcodes. It contains every `M6502` entry and assigns every slot.
+//! * `M65816` (256 opcodes): the W65C816S set. It contains every `M65C02`
+//!   entry except the bit instructions (`RMBn`, `SMBn`, `BBRn`, `BBSn`),
+//!   whose slots hold the long and stack-relative forms.
 //!
 //! `M65C02` and `M6502X` disagree on most of the slots the base set leaves
 //! open (`0x07` is `RMB0` on one and `SLO zp` on the other), so neither is a
@@ -16,16 +19,87 @@
 //! slots, `NOP` many); [`canonical_opcode`] names the one slot the assembler
 //! emits. `JAM` is modelled as a 1-byte implied instruction.
 //!
-//! Every instruction length is a pure function of its addressing mode
-//! (see [`Mode::len`]), which is why the assembler needs no fixup pass.
+//! An instruction's length follows from its addressing mode (see
+//! [`Mode::len`]) and, for the two immediate modes of the 65816 that are as
+//! wide as a register, from the register widths in effect
+//! ([`Mode::len_at`]). Both are known when the assembler lays a statement
+//! out, which is why it needs no fixup pass.
 
 use crate::cpu::Cpu;
 
+/// Widths of the accumulator and of the index registers on the 65816:
+/// the M and X flags of its status register, as the code at some place
+/// assumes them. Every other CPU has 8-bit registers, the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Widths {
+    /// The accumulator is 16 bits wide.
+    pub a16: bool,
+    /// The index registers are 16 bits wide.
+    pub x16: bool,
+}
+
+impl Widths {
+    /// The widths after `REP #mask` (`set` false) or `SEP #mask` (`set`
+    /// true): bit 5 of the mask is the M flag, bit 4 the X flag, and a set
+    /// flag means 8 bits.
+    pub fn after(self, set: bool, mask: u8) -> Self {
+        Widths {
+            a16: if mask & 0x20 != 0 { !set } else { self.a16 },
+            x16: if mask & 0x10 != 0 { !set } else { self.x16 },
+        }
+    }
+}
+
+/// The number of bytes of an address operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Size {
+    /// One byte: a zero-page (direct-page) address.
+    Direct = 0,
+    /// Two bytes: an address within a bank.
+    Absolute = 1,
+    /// Three bytes: an address with its bank (65816).
+    Long = 2,
+}
+
+impl Size {
+    /// The prefix that forces this size in an operand: `z:`, `a:`, `f:`.
+    pub fn prefix(self) -> &'static str {
+        ["z:", "a:", "f:"][self as usize]
+    }
+}
+
+/// The size the assembler gives an address operand of the known value
+/// `value` in an instruction at `pc`, when nothing forces one. `has` tells
+/// which sizes the instruction has in the operand form at hand, indexed by
+/// [`Size`]; at least one has to exist.
+///
+/// A value below `$100` is a direct-page address, one up to `$FFFF` an
+/// absolute one. A larger value carries a bank byte: in the bank of `pc`
+/// it is still absolute, the address within that bank; in another bank it
+/// is long. A size the instruction lacks falls to the next larger one,
+/// then to the next smaller, and the value is range-checked against it
+/// when it is encoded. The disassembler asks the same question to decide
+/// whether an operand needs a size prefix to assemble back.
+pub fn auto_size(value: i64, pc: u32, has: [bool; 3]) -> Size {
+    let [direct, absolute, long] = has;
+    let in_bank = value > 0xFFFF && value >> 16 == i64::from(pc >> 16);
+    if direct && ((0..0x100).contains(&value) || !(absolute || long)) {
+        Size::Direct
+    } else if absolute && ((0..=0xFFFF).contains(&value) || in_bank || !long) {
+        Size::Absolute
+    } else if long {
+        Size::Long
+    } else {
+        Size::Absolute
+    }
+}
+
 /// Addressing modes of the 65xx family.
 ///
-/// The mode fully determines the instruction length and the operand layout
-/// (how many operand bytes follow the opcode byte), so the table stores no
-/// per-entry length of its own apart from the cached [`Instruction::length`].
+/// The mode determines the operand layout (how many operand bytes follow
+/// the opcode byte) and with it the instruction length, so the table
+/// stores no per-entry length of its own apart from the cached
+/// [`Instruction::length`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     /// No operand (`BRK`, `PHX`, `NOP`).
@@ -60,10 +134,35 @@ pub enum Mode {
     Relative,
     /// `BBRn`/`BBSn` (65C02): zero-page address plus branch displacement.
     BitBranch,
+    /// Immediate operand as wide as the accumulator (65816: `LDA #`).
+    ImmediateM,
+    /// Immediate operand as wide as the index registers (65816: `LDX #`).
+    ImmediateX,
+    /// 24-bit address (`LDA $123456`, 65816).
+    AbsoluteLong,
+    /// 24-bit address plus X register (65816).
+    AbsoluteLongX,
+    /// `[dp]`: 24-bit effective address, 8-bit base (65816).
+    IndirectLong,
+    /// `[dp],Y` (65816).
+    IndirectLongY,
+    /// `JML [abs]`: 24-bit vector at a 16-bit address (65816).
+    AbsoluteIndirectLong,
+    /// `sr,S`: 8-bit offset from the stack pointer (65816).
+    StackRelative,
+    /// `(sr,S),Y` (65816).
+    StackRelativeIndirectY,
+    /// Signed 16-bit displacement from the end of the instruction (`BRL`,
+    /// `PER`; 65816).
+    RelativeLong,
+    /// `MVN`/`MVP` (65816): source bank and destination bank. The
+    /// destination is the first operand byte, the source the second.
+    BlockMove,
 }
 
 impl Mode {
-    /// Total instruction length in bytes (opcode byte included).
+    /// Total instruction length in bytes (opcode byte included), with
+    /// 8-bit registers.
     // An instruction is never empty, so there is no `is_empty` to pair
     // this with.
     #[allow(clippy::len_without_is_empty)]
@@ -71,20 +170,70 @@ impl Mode {
         match self {
             Mode::Implied | Mode::Accumulator => 1,
             Mode::Immediate
+            | Mode::ImmediateM
+            | Mode::ImmediateX
             | Mode::Zeropage
             | Mode::ZeropageX
             | Mode::ZeropageY
             | Mode::IndexedIndirect
             | Mode::IndirectIndexed
             | Mode::ZeropageIndirect
+            | Mode::IndirectLong
+            | Mode::IndirectLongY
+            | Mode::StackRelative
+            | Mode::StackRelativeIndirectY
             | Mode::Relative => 2,
             Mode::Absolute
             | Mode::AbsoluteX
             | Mode::AbsoluteY
             | Mode::Indirect
             | Mode::IndirectX
+            | Mode::AbsoluteIndirectLong
+            | Mode::RelativeLong
+            | Mode::BlockMove
             | Mode::BitBranch => 3,
+            Mode::AbsoluteLong | Mode::AbsoluteLongX => 4,
         }
+    }
+
+    /// Total instruction length with the register widths `widths`: an
+    /// immediate operand for a 16-bit register is one byte longer.
+    pub const fn len_at(self, widths: Widths) -> u8 {
+        let wide = match self {
+            Mode::ImmediateM => widths.a16,
+            Mode::ImmediateX => widths.x16,
+            _ => false,
+        };
+        self.len() + wide as u8
+    }
+
+    /// The direct-page, absolute and long variants of the operand form
+    /// this mode belongs to (`expr`, `expr,x` or `expr,y`), indexed by
+    /// [`Size`], and the size this mode is. `None` for a mode whose
+    /// operand has one size only.
+    pub const fn sizes(self) -> Option<([Option<Mode>; 3], Size)> {
+        const PLAIN: [Option<Mode>; 3] = [
+            Some(Mode::Zeropage),
+            Some(Mode::Absolute),
+            Some(Mode::AbsoluteLong),
+        ];
+        const X: [Option<Mode>; 3] = [
+            Some(Mode::ZeropageX),
+            Some(Mode::AbsoluteX),
+            Some(Mode::AbsoluteLongX),
+        ];
+        const Y: [Option<Mode>; 3] = [Some(Mode::ZeropageY), Some(Mode::AbsoluteY), None];
+        Some(match self {
+            Mode::Zeropage => (PLAIN, Size::Direct),
+            Mode::Absolute => (PLAIN, Size::Absolute),
+            Mode::AbsoluteLong => (PLAIN, Size::Long),
+            Mode::ZeropageX => (X, Size::Direct),
+            Mode::AbsoluteX => (X, Size::Absolute),
+            Mode::AbsoluteLongX => (X, Size::Long),
+            Mode::ZeropageY => (Y, Size::Direct),
+            Mode::AbsoluteY => (Y, Size::Absolute),
+            _ => return None,
+        })
     }
 }
 
@@ -94,8 +243,8 @@ pub struct Instruction {
     /// Canonical lowercase mnemonic (`"lda"`, `"bbr0"`, ...).
     pub mnemonic: &'static str,
     pub mode: Mode,
-    /// Cached value of [`Mode::len`]; the assembler and disassembler use
-    /// this to consume or produce the right number of operand bytes.
+    /// Cached value of [`Mode::len`]: the length with 8-bit registers.
+    /// [`Mode::len_at`] gives the length for other register widths.
     pub length: u8,
 }
 
@@ -110,7 +259,7 @@ const fn ins(mnemonic: &'static str, mode: Mode) -> Option<Instruction> {
 const NO: Option<Instruction> = None;
 
 /// 256-slot opcode table per CPU level; row index = [`Cpu`], column = opcode.
-pub static TABLE: [[Option<Instruction>; 256]; 3] = [
+pub static TABLE: [[Option<Instruction>; 256]; 4] = [
     [
         /* M6502 */
         ins("brk", Mode::Implied),         /* $00 */
@@ -888,6 +1037,265 @@ pub static TABLE: [[Option<Instruction>; 256]; 3] = [
         ins("inc", Mode::AbsoluteX),       /* $fe */
         ins("isc", Mode::AbsoluteX),       /* $ff */
     ],
+    [
+        /* M65816 */
+        ins("brk", Mode::Implied),                /* $00 */
+        ins("ora", Mode::IndexedIndirect),        /* $01 */
+        ins("cop", Mode::Immediate),              /* $02 */
+        ins("ora", Mode::StackRelative),          /* $03 */
+        ins("tsb", Mode::Zeropage),               /* $04 */
+        ins("ora", Mode::Zeropage),               /* $05 */
+        ins("asl", Mode::Zeropage),               /* $06 */
+        ins("ora", Mode::IndirectLong),           /* $07 */
+        ins("php", Mode::Implied),                /* $08 */
+        ins("ora", Mode::ImmediateM),             /* $09 */
+        ins("asl", Mode::Accumulator),            /* $0a */
+        ins("phd", Mode::Implied),                /* $0b */
+        ins("tsb", Mode::Absolute),               /* $0c */
+        ins("ora", Mode::Absolute),               /* $0d */
+        ins("asl", Mode::Absolute),               /* $0e */
+        ins("ora", Mode::AbsoluteLong),           /* $0f */
+        ins("bpl", Mode::Relative),               /* $10 */
+        ins("ora", Mode::IndirectIndexed),        /* $11 */
+        ins("ora", Mode::ZeropageIndirect),       /* $12 */
+        ins("ora", Mode::StackRelativeIndirectY), /* $13 */
+        ins("trb", Mode::Zeropage),               /* $14 */
+        ins("ora", Mode::ZeropageX),              /* $15 */
+        ins("asl", Mode::ZeropageX),              /* $16 */
+        ins("ora", Mode::IndirectLongY),          /* $17 */
+        ins("clc", Mode::Implied),                /* $18 */
+        ins("ora", Mode::AbsoluteY),              /* $19 */
+        ins("inc", Mode::Accumulator),            /* $1a */
+        ins("tcs", Mode::Implied),                /* $1b */
+        ins("trb", Mode::Absolute),               /* $1c */
+        ins("ora", Mode::AbsoluteX),              /* $1d */
+        ins("asl", Mode::AbsoluteX),              /* $1e */
+        ins("ora", Mode::AbsoluteLongX),          /* $1f */
+        ins("jsr", Mode::Absolute),               /* $20 */
+        ins("and", Mode::IndexedIndirect),        /* $21 */
+        ins("jsl", Mode::AbsoluteLong),           /* $22 */
+        ins("and", Mode::StackRelative),          /* $23 */
+        ins("bit", Mode::Zeropage),               /* $24 */
+        ins("and", Mode::Zeropage),               /* $25 */
+        ins("rol", Mode::Zeropage),               /* $26 */
+        ins("and", Mode::IndirectLong),           /* $27 */
+        ins("plp", Mode::Implied),                /* $28 */
+        ins("and", Mode::ImmediateM),             /* $29 */
+        ins("rol", Mode::Accumulator),            /* $2a */
+        ins("pld", Mode::Implied),                /* $2b */
+        ins("bit", Mode::Absolute),               /* $2c */
+        ins("and", Mode::Absolute),               /* $2d */
+        ins("rol", Mode::Absolute),               /* $2e */
+        ins("and", Mode::AbsoluteLong),           /* $2f */
+        ins("bmi", Mode::Relative),               /* $30 */
+        ins("and", Mode::IndirectIndexed),        /* $31 */
+        ins("and", Mode::ZeropageIndirect),       /* $32 */
+        ins("and", Mode::StackRelativeIndirectY), /* $33 */
+        ins("bit", Mode::ZeropageX),              /* $34 */
+        ins("and", Mode::ZeropageX),              /* $35 */
+        ins("rol", Mode::ZeropageX),              /* $36 */
+        ins("and", Mode::IndirectLongY),          /* $37 */
+        ins("sec", Mode::Implied),                /* $38 */
+        ins("and", Mode::AbsoluteY),              /* $39 */
+        ins("dec", Mode::Accumulator),            /* $3a */
+        ins("tsc", Mode::Implied),                /* $3b */
+        ins("bit", Mode::AbsoluteX),              /* $3c */
+        ins("and", Mode::AbsoluteX),              /* $3d */
+        ins("rol", Mode::AbsoluteX),              /* $3e */
+        ins("and", Mode::AbsoluteLongX),          /* $3f */
+        ins("rti", Mode::Implied),                /* $40 */
+        ins("eor", Mode::IndexedIndirect),        /* $41 */
+        ins("wdm", Mode::Immediate),              /* $42 */
+        ins("eor", Mode::StackRelative),          /* $43 */
+        ins("mvp", Mode::BlockMove),              /* $44 */
+        ins("eor", Mode::Zeropage),               /* $45 */
+        ins("lsr", Mode::Zeropage),               /* $46 */
+        ins("eor", Mode::IndirectLong),           /* $47 */
+        ins("pha", Mode::Implied),                /* $48 */
+        ins("eor", Mode::ImmediateM),             /* $49 */
+        ins("lsr", Mode::Accumulator),            /* $4a */
+        ins("phk", Mode::Implied),                /* $4b */
+        ins("jmp", Mode::Absolute),               /* $4c */
+        ins("eor", Mode::Absolute),               /* $4d */
+        ins("lsr", Mode::Absolute),               /* $4e */
+        ins("eor", Mode::AbsoluteLong),           /* $4f */
+        ins("bvc", Mode::Relative),               /* $50 */
+        ins("eor", Mode::IndirectIndexed),        /* $51 */
+        ins("eor", Mode::ZeropageIndirect),       /* $52 */
+        ins("eor", Mode::StackRelativeIndirectY), /* $53 */
+        ins("mvn", Mode::BlockMove),              /* $54 */
+        ins("eor", Mode::ZeropageX),              /* $55 */
+        ins("lsr", Mode::ZeropageX),              /* $56 */
+        ins("eor", Mode::IndirectLongY),          /* $57 */
+        ins("cli", Mode::Implied),                /* $58 */
+        ins("eor", Mode::AbsoluteY),              /* $59 */
+        ins("phy", Mode::Implied),                /* $5a */
+        ins("tcd", Mode::Implied),                /* $5b */
+        ins("jml", Mode::AbsoluteLong),           /* $5c */
+        ins("eor", Mode::AbsoluteX),              /* $5d */
+        ins("lsr", Mode::AbsoluteX),              /* $5e */
+        ins("eor", Mode::AbsoluteLongX),          /* $5f */
+        ins("rts", Mode::Implied),                /* $60 */
+        ins("adc", Mode::IndexedIndirect),        /* $61 */
+        ins("per", Mode::RelativeLong),           /* $62 */
+        ins("adc", Mode::StackRelative),          /* $63 */
+        ins("stz", Mode::Zeropage),               /* $64 */
+        ins("adc", Mode::Zeropage),               /* $65 */
+        ins("ror", Mode::Zeropage),               /* $66 */
+        ins("adc", Mode::IndirectLong),           /* $67 */
+        ins("pla", Mode::Implied),                /* $68 */
+        ins("adc", Mode::ImmediateM),             /* $69 */
+        ins("ror", Mode::Accumulator),            /* $6a */
+        ins("rtl", Mode::Implied),                /* $6b */
+        ins("jmp", Mode::Indirect),               /* $6c */
+        ins("adc", Mode::Absolute),               /* $6d */
+        ins("ror", Mode::Absolute),               /* $6e */
+        ins("adc", Mode::AbsoluteLong),           /* $6f */
+        ins("bvs", Mode::Relative),               /* $70 */
+        ins("adc", Mode::IndirectIndexed),        /* $71 */
+        ins("adc", Mode::ZeropageIndirect),       /* $72 */
+        ins("adc", Mode::StackRelativeIndirectY), /* $73 */
+        ins("stz", Mode::ZeropageX),              /* $74 */
+        ins("adc", Mode::ZeropageX),              /* $75 */
+        ins("ror", Mode::ZeropageX),              /* $76 */
+        ins("adc", Mode::IndirectLongY),          /* $77 */
+        ins("sei", Mode::Implied),                /* $78 */
+        ins("adc", Mode::AbsoluteY),              /* $79 */
+        ins("ply", Mode::Implied),                /* $7a */
+        ins("tdc", Mode::Implied),                /* $7b */
+        ins("jmp", Mode::IndirectX),              /* $7c */
+        ins("adc", Mode::AbsoluteX),              /* $7d */
+        ins("ror", Mode::AbsoluteX),              /* $7e */
+        ins("adc", Mode::AbsoluteLongX),          /* $7f */
+        ins("bra", Mode::Relative),               /* $80 */
+        ins("sta", Mode::IndexedIndirect),        /* $81 */
+        ins("brl", Mode::RelativeLong),           /* $82 */
+        ins("sta", Mode::StackRelative),          /* $83 */
+        ins("sty", Mode::Zeropage),               /* $84 */
+        ins("sta", Mode::Zeropage),               /* $85 */
+        ins("stx", Mode::Zeropage),               /* $86 */
+        ins("sta", Mode::IndirectLong),           /* $87 */
+        ins("dey", Mode::Implied),                /* $88 */
+        ins("bit", Mode::ImmediateM),             /* $89 */
+        ins("txa", Mode::Implied),                /* $8a */
+        ins("phb", Mode::Implied),                /* $8b */
+        ins("sty", Mode::Absolute),               /* $8c */
+        ins("sta", Mode::Absolute),               /* $8d */
+        ins("stx", Mode::Absolute),               /* $8e */
+        ins("sta", Mode::AbsoluteLong),           /* $8f */
+        ins("bcc", Mode::Relative),               /* $90 */
+        ins("sta", Mode::IndirectIndexed),        /* $91 */
+        ins("sta", Mode::ZeropageIndirect),       /* $92 */
+        ins("sta", Mode::StackRelativeIndirectY), /* $93 */
+        ins("sty", Mode::ZeropageX),              /* $94 */
+        ins("sta", Mode::ZeropageX),              /* $95 */
+        ins("stx", Mode::ZeropageY),              /* $96 */
+        ins("sta", Mode::IndirectLongY),          /* $97 */
+        ins("tya", Mode::Implied),                /* $98 */
+        ins("sta", Mode::AbsoluteY),              /* $99 */
+        ins("txs", Mode::Implied),                /* $9a */
+        ins("txy", Mode::Implied),                /* $9b */
+        ins("stz", Mode::Absolute),               /* $9c */
+        ins("sta", Mode::AbsoluteX),              /* $9d */
+        ins("stz", Mode::AbsoluteX),              /* $9e */
+        ins("sta", Mode::AbsoluteLongX),          /* $9f */
+        ins("ldy", Mode::ImmediateX),             /* $a0 */
+        ins("lda", Mode::IndexedIndirect),        /* $a1 */
+        ins("ldx", Mode::ImmediateX),             /* $a2 */
+        ins("lda", Mode::StackRelative),          /* $a3 */
+        ins("ldy", Mode::Zeropage),               /* $a4 */
+        ins("lda", Mode::Zeropage),               /* $a5 */
+        ins("ldx", Mode::Zeropage),               /* $a6 */
+        ins("lda", Mode::IndirectLong),           /* $a7 */
+        ins("tay", Mode::Implied),                /* $a8 */
+        ins("lda", Mode::ImmediateM),             /* $a9 */
+        ins("tax", Mode::Implied),                /* $aa */
+        ins("plb", Mode::Implied),                /* $ab */
+        ins("ldy", Mode::Absolute),               /* $ac */
+        ins("lda", Mode::Absolute),               /* $ad */
+        ins("ldx", Mode::Absolute),               /* $ae */
+        ins("lda", Mode::AbsoluteLong),           /* $af */
+        ins("bcs", Mode::Relative),               /* $b0 */
+        ins("lda", Mode::IndirectIndexed),        /* $b1 */
+        ins("lda", Mode::ZeropageIndirect),       /* $b2 */
+        ins("lda", Mode::StackRelativeIndirectY), /* $b3 */
+        ins("ldy", Mode::ZeropageX),              /* $b4 */
+        ins("lda", Mode::ZeropageX),              /* $b5 */
+        ins("ldx", Mode::ZeropageY),              /* $b6 */
+        ins("lda", Mode::IndirectLongY),          /* $b7 */
+        ins("clv", Mode::Implied),                /* $b8 */
+        ins("lda", Mode::AbsoluteY),              /* $b9 */
+        ins("tsx", Mode::Implied),                /* $ba */
+        ins("tyx", Mode::Implied),                /* $bb */
+        ins("ldy", Mode::AbsoluteX),              /* $bc */
+        ins("lda", Mode::AbsoluteX),              /* $bd */
+        ins("ldx", Mode::AbsoluteY),              /* $be */
+        ins("lda", Mode::AbsoluteLongX),          /* $bf */
+        ins("cpy", Mode::ImmediateX),             /* $c0 */
+        ins("cmp", Mode::IndexedIndirect),        /* $c1 */
+        ins("rep", Mode::Immediate),              /* $c2 */
+        ins("cmp", Mode::StackRelative),          /* $c3 */
+        ins("cpy", Mode::Zeropage),               /* $c4 */
+        ins("cmp", Mode::Zeropage),               /* $c5 */
+        ins("dec", Mode::Zeropage),               /* $c6 */
+        ins("cmp", Mode::IndirectLong),           /* $c7 */
+        ins("iny", Mode::Implied),                /* $c8 */
+        ins("cmp", Mode::ImmediateM),             /* $c9 */
+        ins("dex", Mode::Implied),                /* $ca */
+        ins("wai", Mode::Implied),                /* $cb */
+        ins("cpy", Mode::Absolute),               /* $cc */
+        ins("cmp", Mode::Absolute),               /* $cd */
+        ins("dec", Mode::Absolute),               /* $ce */
+        ins("cmp", Mode::AbsoluteLong),           /* $cf */
+        ins("bne", Mode::Relative),               /* $d0 */
+        ins("cmp", Mode::IndirectIndexed),        /* $d1 */
+        ins("cmp", Mode::ZeropageIndirect),       /* $d2 */
+        ins("cmp", Mode::StackRelativeIndirectY), /* $d3 */
+        ins("pei", Mode::ZeropageIndirect),       /* $d4 */
+        ins("cmp", Mode::ZeropageX),              /* $d5 */
+        ins("dec", Mode::ZeropageX),              /* $d6 */
+        ins("cmp", Mode::IndirectLongY),          /* $d7 */
+        ins("cld", Mode::Implied),                /* $d8 */
+        ins("cmp", Mode::AbsoluteY),              /* $d9 */
+        ins("phx", Mode::Implied),                /* $da */
+        ins("stp", Mode::Implied),                /* $db */
+        ins("jml", Mode::AbsoluteIndirectLong),   /* $dc */
+        ins("cmp", Mode::AbsoluteX),              /* $dd */
+        ins("dec", Mode::AbsoluteX),              /* $de */
+        ins("cmp", Mode::AbsoluteLongX),          /* $df */
+        ins("cpx", Mode::ImmediateX),             /* $e0 */
+        ins("sbc", Mode::IndexedIndirect),        /* $e1 */
+        ins("sep", Mode::Immediate),              /* $e2 */
+        ins("sbc", Mode::StackRelative),          /* $e3 */
+        ins("cpx", Mode::Zeropage),               /* $e4 */
+        ins("sbc", Mode::Zeropage),               /* $e5 */
+        ins("inc", Mode::Zeropage),               /* $e6 */
+        ins("sbc", Mode::IndirectLong),           /* $e7 */
+        ins("inx", Mode::Implied),                /* $e8 */
+        ins("sbc", Mode::ImmediateM),             /* $e9 */
+        ins("nop", Mode::Implied),                /* $ea */
+        ins("xba", Mode::Implied),                /* $eb */
+        ins("cpx", Mode::Absolute),               /* $ec */
+        ins("sbc", Mode::Absolute),               /* $ed */
+        ins("inc", Mode::Absolute),               /* $ee */
+        ins("sbc", Mode::AbsoluteLong),           /* $ef */
+        ins("beq", Mode::Relative),               /* $f0 */
+        ins("sbc", Mode::IndirectIndexed),        /* $f1 */
+        ins("sbc", Mode::ZeropageIndirect),       /* $f2 */
+        ins("sbc", Mode::StackRelativeIndirectY), /* $f3 */
+        ins("pea", Mode::Absolute),               /* $f4 */
+        ins("sbc", Mode::ZeropageX),              /* $f5 */
+        ins("inc", Mode::ZeropageX),              /* $f6 */
+        ins("sbc", Mode::IndirectLongY),          /* $f7 */
+        ins("sed", Mode::Implied),                /* $f8 */
+        ins("sbc", Mode::AbsoluteY),              /* $f9 */
+        ins("plx", Mode::Implied),                /* $fa */
+        ins("xce", Mode::Implied),                /* $fb */
+        ins("jsr", Mode::IndirectX),              /* $fc */
+        ins("sbc", Mode::AbsoluteX),              /* $fd */
+        ins("inc", Mode::AbsoluteX),              /* $fe */
+        ins("sbc", Mode::AbsoluteLongX),          /* $ff */
+    ],
 ];
 
 /// Look up an opcode for a target CPU.
@@ -933,6 +1341,115 @@ mod tests {
         assert_eq!(TABLE[Cpu::M6502 as usize].iter().flatten().count(), 151);
         assert_eq!(TABLE[Cpu::M65C02 as usize].iter().flatten().count(), 212);
         assert_eq!(TABLE[Cpu::M6502X as usize].iter().flatten().count(), 256);
+        assert_eq!(TABLE[Cpu::M65816 as usize].iter().flatten().count(), 256);
+    }
+
+    #[test]
+    fn the_65816_contains_the_65c02_without_its_bit_instructions() {
+        let bit = |m: &str| {
+            ["rmb", "smb", "bbr", "bbs"]
+                .iter()
+                .any(|p| m.starts_with(p))
+        };
+        let mut replaced = 0;
+        for (op, old) in TABLE[Cpu::M65C02 as usize].iter().enumerate() {
+            let new = TABLE[Cpu::M65816 as usize][op].unwrap();
+            match old {
+                Some(old) if bit(old.mnemonic) => replaced += 1,
+                // The immediate operands follow the register widths now.
+                Some(old) if old.mode == Mode::Immediate => {
+                    assert_eq!(new.mnemonic, old.mnemonic, "${op:02x}");
+                    assert!(
+                        matches!(new.mode, Mode::ImmediateM | Mode::ImmediateX),
+                        "${op:02x}"
+                    );
+                }
+                Some(old) => assert_eq!(new, *old, "${op:02x}"),
+                None => {}
+            }
+        }
+        assert_eq!(replaced, 32);
+    }
+
+    #[test]
+    fn wide_set() {
+        let w = Cpu::M65816;
+        assert_eq!(at(0xA9, w), Some(("lda", Mode::ImmediateM)));
+        assert_eq!(at(0xA2, w), Some(("ldx", Mode::ImmediateX)));
+        assert_eq!(at(0xC2, w), Some(("rep", Mode::Immediate)));
+        assert_eq!(at(0xE2, w), Some(("sep", Mode::Immediate)));
+        assert_eq!(at(0x02, w), Some(("cop", Mode::Immediate)));
+        assert_eq!(at(0x42, w), Some(("wdm", Mode::Immediate)));
+        assert_eq!(at(0xAF, w), Some(("lda", Mode::AbsoluteLong)));
+        assert_eq!(at(0xBF, w), Some(("lda", Mode::AbsoluteLongX)));
+        assert_eq!(at(0xA7, w), Some(("lda", Mode::IndirectLong)));
+        assert_eq!(at(0xB7, w), Some(("lda", Mode::IndirectLongY)));
+        assert_eq!(at(0xA3, w), Some(("lda", Mode::StackRelative)));
+        assert_eq!(at(0xB3, w), Some(("lda", Mode::StackRelativeIndirectY)));
+        assert_eq!(at(0x22, w), Some(("jsl", Mode::AbsoluteLong)));
+        assert_eq!(at(0x5C, w), Some(("jml", Mode::AbsoluteLong)));
+        assert_eq!(at(0xDC, w), Some(("jml", Mode::AbsoluteIndirectLong)));
+        assert_eq!(at(0xFC, w), Some(("jsr", Mode::IndirectX)));
+        assert_eq!(at(0x82, w), Some(("brl", Mode::RelativeLong)));
+        assert_eq!(at(0x62, w), Some(("per", Mode::RelativeLong)));
+        assert_eq!(at(0xF4, w), Some(("pea", Mode::Absolute)));
+        assert_eq!(at(0xD4, w), Some(("pei", Mode::ZeropageIndirect)));
+        assert_eq!(at(0x54, w), Some(("mvn", Mode::BlockMove)));
+        assert_eq!(at(0x44, w), Some(("mvp", Mode::BlockMove)));
+        assert_eq!(at(0x6B, w), Some(("rtl", Mode::Implied)));
+        assert_eq!(at(0xFB, w), Some(("xce", Mode::Implied)));
+        // Every mnemonic and mode has one slot: no opcode needs a rule to
+        // be the one the assembler emits.
+        for (op, ins) in TABLE[w as usize].iter().enumerate() {
+            let ins = ins.unwrap();
+            assert_eq!(
+                canonical_opcode(w, ins.mnemonic, ins.mode),
+                Some(op as u8),
+                "${op:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn lengths_follow_the_register_widths() {
+        let wide = Widths {
+            a16: true,
+            x16: false,
+        };
+        assert_eq!(Mode::ImmediateM.len_at(Widths::default()), 2);
+        assert_eq!(Mode::ImmediateM.len_at(wide), 3);
+        assert_eq!(Mode::ImmediateX.len_at(wide), 2);
+        assert_eq!(Mode::Immediate.len_at(wide), 2);
+        assert_eq!(Mode::AbsoluteLong.len_at(wide), 4);
+        // REP clears flags (16 bits), SEP sets them (8 bits).
+        let w = Widths::default().after(false, 0x30);
+        assert_eq!((w.a16, w.x16), (true, true));
+        let w = w.after(true, 0x20);
+        assert_eq!((w.a16, w.x16), (false, true));
+        assert_eq!(w.after(false, 0xCF), w);
+    }
+
+    #[test]
+    fn operand_sizes() {
+        let all = [true, true, true];
+        assert_eq!(auto_size(0x12, 0, all), Size::Direct);
+        assert_eq!(auto_size(0x100, 0, all), Size::Absolute);
+        assert_eq!(auto_size(0xFFFF, 0x01_8000, all), Size::Absolute);
+        // A bank byte: absolute in the bank of the code, long elsewhere.
+        assert_eq!(auto_size(0x01_8123, 0x01_8000, all), Size::Absolute);
+        assert_eq!(auto_size(0x01_0012, 0x01_8000, all), Size::Absolute);
+        assert_eq!(auto_size(0x7E_0012, 0x01_8000, all), Size::Long);
+        assert_eq!(auto_size(0x01_8123, 0x8000, all), Size::Long);
+        // A missing size falls to a larger one, then to a smaller one.
+        assert_eq!(auto_size(0x12, 0, [false, true, true]), Size::Absolute);
+        assert_eq!(auto_size(0x12, 0, [false, false, true]), Size::Long);
+        assert_eq!(auto_size(0x1234, 0, [true, false, false]), Size::Direct);
+        assert_eq!(auto_size(0x7E_0012, 0, [true, true, false]), Size::Absolute);
+        assert_eq!(auto_size(-1, 0, all), Size::Long);
+        assert_eq!(auto_size(-1, 0, [true, true, false]), Size::Absolute);
+        assert_eq!(Mode::AbsoluteX.sizes().unwrap().1, Size::Absolute);
+        assert_eq!(Mode::ZeropageY.sizes().unwrap().0[2], None);
+        assert!(Mode::Indirect.sizes().is_none());
     }
 
     #[test]

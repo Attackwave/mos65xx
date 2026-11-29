@@ -20,6 +20,13 @@
 //! The location counter may not pass `$10000`, and a program may not emit
 //! more bytes than the address space holds. Both are checked statement by
 //! statement, which also bounds the memory a hostile source can claim.
+//!
+//! The 65816 has 256 banks of 64K. Its location counter carries the bank
+//! byte, which only `.org` sets: within a bank the counter runs as on the
+//! other levels and may not pass the bank's end. All bytes of a program
+//! lie in one bank, so an image never exceeds 64K. The register widths
+//! that settle the length of an immediate operand come from `.a8`,
+//! `.a16`, `.i8` and `.i16`; `.setcpu` sets both to 8 bits.
 //! Writing to an address twice is an error, reported at the statement that
 //! writes it the second time.
 
@@ -29,12 +36,14 @@ use std::path::{Path, PathBuf};
 
 use mos65xx_core::cpu::Cpu;
 use mos65xx_core::errors::Diagnostic;
+use mos65xx_core::opcodes::Widths;
 
 use crate::directives::{
     DataItem, MAX_ERRORS, PROGRAM_TOO_LARGE, Stmt, StmtKind, TOO_MANY_ERRORS, preprocess,
 };
 use crate::encoder::{Plan, SymResolver, encode_instruction, plan_instruction};
 use crate::expr::{Lookup, eval_expr};
+use crate::output::address;
 
 /// Returned by [`Assembler::assemble`] when the source has errors; the
 /// reasons are in [`Assembler::diags`].
@@ -74,6 +83,8 @@ pub struct Assembled {
     pub instruction_count: usize,
     /// Total bytes emitted, data included.
     pub byte_count: usize,
+    /// The CPU level in effect at the end of the source.
+    pub cpu: Cpu,
 }
 
 /// A two-pass assembler for the 65xx family.
@@ -99,7 +110,8 @@ pub struct Assembler {
 
 /// The planned form of one statement, enough to re-walk it in pass 2.
 enum Item<'a> {
-    Ins(&'a Stmt, Plan),
+    /// An instruction with its plan and the CPU level it was planned for.
+    Ins(&'a Stmt, Plan, Cpu),
     /// Data of this many bytes, encoded in pass 2.
     Data(&'a Stmt, usize),
     /// A reservation of this many bytes.
@@ -146,7 +158,20 @@ impl Assembler {
         let mut pc = i64::from(self.origin);
         let mut emitted = 0i64;
         let mut cpu = self.cpu;
+        let mut widths = Widths::default();
         let mut errors = 0usize;
+        if pc > i64::from(cpu.max_address()) + 1 {
+            let message = format!(
+                "the origin {} is beyond the addresses of the {cpu}",
+                address(self.origin)
+            );
+            diags.push(Diagnostic::error(message, main_name, 1));
+            return Err(AssemblyFailed);
+        }
+        // First address of the bank the location counter runs in, and the
+        // bank the bytes emitted so far lie in.
+        let mut bank = bank_base(cpu, pc);
+        let mut image_bank: Option<i64> = None;
 
         // ---- Pass 1: layout ------------------------------------------
         for s in &stmts {
@@ -164,17 +189,40 @@ impl Assembler {
                 }
                 StmtKind::SetCpu(name) => {
                     match Cpu::parse(name) {
-                        Some(c) => cpu = c,
+                        Some(c) => {
+                            cpu = c;
+                            widths = Widths::default();
+                        }
                         None => fail(format!("unknown CPU `{name}`")),
+                    }
+                    0
+                }
+                StmtKind::Width { index, wide } => {
+                    if cpu != Cpu::M65816 {
+                        let name = format!(
+                            ".{}{}",
+                            if *index { 'i' } else { 'a' },
+                            if *wide { 16 } else { 8 }
+                        );
+                        fail(format!("`{name}` needs the 65816, not the {cpu}"));
+                    } else if *index {
+                        widths.x16 = *wide;
+                    } else {
+                        widths.a16 = *wide;
                     }
                     0
                 }
                 StmtKind::Org(text) => {
                     match eval_at(text, pc, &symbols) {
                         // `$10000`, one past the last address, is where the
-                        // counter stands after a byte at `$FFFF`.
-                        Ok(v) if (0..=ADDRESS_SPACE).contains(&v) => {
+                        // counter stands after a byte at `$FFFF`. On the
+                        // 65816 it is the first address of bank 1.
+                        Ok(v)
+                            if (0..=ADDRESS_SPACE.max(i64::from(cpu.max_address())))
+                                .contains(&v) =>
+                        {
                             pc = v;
+                            bank = bank_base(cpu, v);
                             items.push(Item::Org(v as u32));
                         }
                         Ok(v) => fail(format!(".org out of range: {v}")),
@@ -184,9 +232,9 @@ impl Assembler {
                 }
                 StmtKind::Ins { mnemonic, operands } => {
                     let res = SymResolver::new(&symbols, true, pc as u32);
-                    match plan_instruction(cpu, mnemonic, operands, &res) {
+                    match plan_instruction(cpu, widths, mnemonic, operands, &res) {
                         Ok(plan) => {
-                            items.push(Item::Ins(s, plan));
+                            items.push(Item::Ins(s, plan, cpu));
                             i64::from(plan.len)
                         }
                         Err(e) => {
@@ -232,8 +280,22 @@ impl Assembler {
             };
             pc += len;
             emitted += len;
-            if pc > ADDRESS_SPACE {
-                fail("location counter passes $FFFF".to_string());
+            if pc > bank + ADDRESS_SPACE {
+                fail(match bank {
+                    0 => "location counter passes $FFFF".to_string(),
+                    _ => format!(
+                        "location counter passes the end of bank ${:02X}",
+                        bank >> 16
+                    ),
+                });
+                return Err(AssemblyFailed);
+            }
+            if len > 0 && *image_bank.get_or_insert(bank) != bank {
+                fail(format!(
+                    "the program has bytes in bank ${:02X} and in bank ${:02X}; an image holds one bank",
+                    image_bank.unwrap_or(bank) >> 16,
+                    bank >> 16
+                ));
                 return Err(AssemblyFailed);
             }
             if emitted > ADDRESS_SPACE {
@@ -265,27 +327,30 @@ impl Assembler {
                     pc = *v;
                     continue;
                 }
-                Item::Ins(s, plan) => {
+                Item::Ins(s, plan, cpu) => {
                     let StmtKind::Ins { mnemonic, operands } = &s.kind else {
                         unreachable!("Item::Ins without an instruction")
                     };
                     instruction_count += 1;
                     let res = SymResolver::new(&symbols, false, pc);
-                    let bytes = encode_instruction(mnemonic, plan, operands, pc, &res);
+                    let bytes = encode_instruction(*cpu, mnemonic, plan, operands, pc, &res);
                     (*s, usize::from(plan.len), bytes)
                 }
                 Item::Data(s, len) => (*s, *len, encode_data(s, &symbols, pc)),
                 Item::Reserve(s, len) => (*s, *len, encode_fill(s, *len, &symbols, pc)),
                 Item::IncBin(s, bytes) => (*s, bytes.len(), Ok(bytes.clone())),
             };
-            let start = pc as usize;
+            // All bytes lie in one bank, so the address within the bank
+            // identifies them.
+            let start = (pc & 0xFFFF) as usize;
+            let at = pc;
             pc += len as u32;
             let result =
                 bytes.and_then(
                     |bytes| match written[start..start + len].iter().position(|w| *w) {
-                        Some(at) => Err(format!(
-                            "address ${:04X} is written a second time",
-                            start + at
+                        Some(offset) => Err(format!(
+                            "address {} is written a second time",
+                            address(at + offset as u32)
                         )),
                         None => Ok(bytes),
                     },
@@ -295,10 +360,7 @@ impl Assembler {
                     debug_assert_eq!(bytes.len(), len);
                     written[start..start + len].fill(true);
                     if !bytes.is_empty() {
-                        runs.push(Run {
-                            pc: start as u32,
-                            bytes,
-                        });
+                        runs.push(Run { pc: at, bytes });
                     }
                 }
                 Err(e) => {
@@ -321,8 +383,19 @@ impl Assembler {
             symbols,
             final_pc,
             instruction_count,
+            cpu,
         };
         Ok(())
+    }
+}
+
+/// First address of the bank the location counter `pc` runs in on `cpu`.
+/// Only the 65816 has banks; on the other levels the address space is the
+/// one bank there is.
+fn bank_base(cpu: Cpu, pc: i64) -> i64 {
+    match cpu {
+        Cpu::M65816 => pc & !0xFFFF,
+        _ => 0,
     }
 }
 
@@ -550,6 +623,141 @@ table:  .byte <second@loop, >second@loop, <table, >*
         // Rewinding does not make room for more than 64K of output.
         let e = errors_of(".rept 3\n.org 0\n.ds $8000\n.endr\n");
         assert!(e[0].contains("more than 64K"), "{e:?}");
+    }
+
+    #[test]
+    fn wide_programs_live_in_one_bank() {
+        let src = "\
+        .setcpu \"65816\"
+        .org $018000
+start:  rep #$30
+        .a16
+        .i16
+        lda #$1234
+        ldx #table & $ffff
+        sep #$20
+        .a8
+        lda #^table
+        lda table,x
+        lda far,x
+        jsr sub
+        jsl sub
+        jml start
+        bra start
+sub:    rts
+table:  .faraddr start, far
+        .byte <start, >start, ^start
+far = $7e2000
+";
+        let (_, r) = assemble(Cpu::M6502, src);
+        assert_eq!(
+            image(&r),
+            [
+                0xC2, 0x30, // rep #$30
+                0xA9, 0x34, 0x12, // lda #$1234
+                0xA2, 0x21, 0x80, // ldx #table & $ffff
+                0xE2, 0x20, // sep #$20
+                0xA9, 0x01, // lda #^table
+                0xBD, 0x21, 0x80, // lda table,x: a forward reference, absolute
+                0xBF, 0x00, 0x20, 0x7E, // lda far,x: an equate, known wherever it stands
+                0x20, 0x20, 0x80, // jsr sub
+                0x22, 0x20, 0x80, 0x01, // jsl sub
+                0x5C, 0x00, 0x80, 0x01, // jml start
+                0x80, 0xE0, // bra start
+                0x60, // rts
+                0x00, 0x80, 0x01, 0x00, 0x20, 0x7E, // .faraddr
+                0x00, 0x80, 0x01, // .byte
+            ]
+        );
+        assert_eq!(r.runs[0].pc, 0x01_8000);
+        assert_eq!(r.symbols["table"], 0x01_8021);
+        assert_eq!(r.cpu, Cpu::M65816);
+        assert_eq!(r.final_pc, 0x01_802A);
+
+        let wide = |src: &str| {
+            let mut a = Assembler::new(Cpu::M65816, 0x01_8000);
+            let failed = a.assemble("test.s", src).is_err();
+            let messages: Vec<String> = a.diags.iter().map(|d| d.message.clone()).collect();
+            (failed, messages, a.result)
+        };
+        // A backward reference in another bank takes the long form by
+        // itself; a forward one was laid out absolute and says so.
+        let (_, _, r) = wide("far = $7e2000\n lda far,x\n");
+        assert_eq!(image(&r), [0xBF, 0x00, 0x20, 0x7E]);
+        let (failed, e, _) = wide(" lda far\n .org $028000\nfar:\n");
+        assert!(failed && e[0].contains("another bank"), "{e:?}");
+        // The counter stays in its bank, and so does the image.
+        let (failed, e, _) = wide(".org $01ffff\n nop\n nop\n");
+        assert!(failed && e[0].contains("end of bank $01"), "{e:?}");
+        let (failed, e, _) = wide(" nop\n.org $028000\n nop\n");
+        assert!(failed && e[0].contains("bank $01 and in bank $02"), "{e:?}");
+        let (failed, _, r) = wide(".org $ffffff\n nop\nend:\n");
+        assert!(!failed && r.symbols["end"] == 0x100_0000);
+        let (failed, e, _) = wide(".org $1000000\n");
+        assert!(failed && e[0].contains("out of range"), "{e:?}");
+        // Labels without code may stand in other banks.
+        let (failed, _, r) = wide(".org $7e0000\nram:\n.org $018000\n lda ram\n");
+        assert!(!failed);
+        assert_eq!(image(&r), [0xAF, 0x00, 0x00, 0x7E]);
+        // Writing an address twice is found within the bank.
+        let (failed, e, _) = wide(" nop\n.org $018000\n nop\n");
+        assert!(
+            failed && e[0].contains("address $018000 is written a second time"),
+            "{e:?}"
+        );
+
+        // An origin the level does not have.
+        let mut a = Assembler::new(Cpu::M65816, 0x100_0001);
+        assert!(a.assemble("test.s", " nop\n").is_err());
+        assert!(
+            a.diags[0].message.contains("beyond the addresses"),
+            "{:?}",
+            a.diags
+        );
+        let mut a = Assembler::new(Cpu::M6502, 0x1_0001);
+        assert!(a.assemble("test.s", "").is_err());
+    }
+
+    #[test]
+    fn register_widths_are_declared() {
+        // The widths are what the directives say; `REP` and `SEP` are not
+        // followed, and a change of CPU level starts with 8 bits again.
+        let src = "\
+        .setcpu \"65816\"
+        rep #$30
+        lda #$12
+        .a16
+        lda #$12
+        ldx #$12
+        .i16
+        ldx #$12
+        .a8
+        lda #$12
+        .setcpu \"65816\"
+        ldx #$12
+";
+        let (_, r) = assemble(Cpu::M6502, src);
+        assert_eq!(
+            image(&r),
+            [
+                0xC2, 0x30, 0xA9, 0x12, 0xA9, 0x12, 0x00, 0xA2, 0x12, 0xA2, 0x12, 0x00, 0xA9, 0x12,
+                0xA2, 0x12
+            ]
+        );
+        let e = errors_of(" .a16\n");
+        assert!(
+            e[0].contains("`.a16` needs the 65816, not the 6502"),
+            "{e:?}"
+        );
+        let e = errors_of(" .i8\n");
+        assert!(e[0].contains("`.i8` needs the 65816"), "{e:?}");
+        let e = errors_of(".setcpu \"65816\"\n .a16 1\n");
+        assert!(e[0].contains("unexpected text after `.a16`"), "{e:?}");
+        // No bank byte below the 65816.
+        let e = errors_of(".org $018000\n");
+        assert!(e[0].contains("out of range"), "{e:?}");
+        let e = errors_of(" .faraddr $1000000\n");
+        assert!(e[0].contains("out of range for 3 byte"), "{e:?}");
     }
 
     #[test]

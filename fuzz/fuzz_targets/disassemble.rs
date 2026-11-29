@@ -6,21 +6,28 @@ use libfuzzer_sys::fuzz_target;
 use mos65xx_core::Cpu;
 use mos65xx_disasm::disassembler::Disassembler;
 
-const CPUS: [Cpu; 3] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X];
+const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
+/// The banks an image is placed in on the 65816.
+const BANKS: [u32; 4] = [0x00_0000, 0x01_0000, 0x7E_0000, 0xFF_0000];
 
 fuzz_target!(|data: &[u8]| {
     let [selector, lo, hi, image @ ..] = data else {
         return;
     };
-    let origin = u16::from_le_bytes([*lo, *hi]);
-    let Ok(mut dis) = Disassembler::new(image.to_vec(), origin) else {
-        assert!(usize::from(origin) + image.len() > 0x1_0000);
+    let cpu = CPUS[*selector as usize % CPUS.len()];
+    let bank = match cpu {
+        Cpu::M65816 => BANKS[(*selector as usize / CPUS.len()) % BANKS.len()],
+        _ => 0,
+    };
+    let low = u16::from_le_bytes([*lo, *hi]);
+    let origin = bank | u32::from(low);
+    let Ok(dis) = Disassembler::new(image.to_vec(), origin, cpu) else {
+        assert!(usize::from(low) + image.len() > 0x1_0000);
         return;
     };
-    dis.set_cpu(CPUS[*selector as usize % CPUS.len()]);
 
     let lines = dis.disassemble();
-    let mut next = u32::from(origin);
+    let mut next = origin;
     let mut bytes = Vec::with_capacity(image.len());
     for line in &lines {
         assert_eq!(line.address, next, "lines are not contiguous");

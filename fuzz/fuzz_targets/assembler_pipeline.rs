@@ -9,7 +9,7 @@ use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::{generate_binary, generate_intel_hex, generate_srecord};
 use mos65xx_core::Cpu;
 
-const CPUS: [Cpu; 3] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X];
+const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, text)) = data.split_first() else {

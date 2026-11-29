@@ -27,13 +27,13 @@ struct Args {
     #[arg(short, long, value_enum, default_value = "binary")]
     format: OutputFormatArg,
 
-    /// Initial location counter ($hex, 0xhex or decimal); an `.org` in the
-    /// source overrides it
+    /// Initial location counter ($hex, 0xhex or decimal; with a bank byte
+    /// on the 65816); an `.org` in the source overrides it
     #[arg(long, default_value = "0")]
     origin: String,
 
-    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x); a `.setcpu`
-    /// directive in the source overrides it
+    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x, 65816); a
+    /// `.setcpu` directive in the source overrides it
     #[arg(short, long, default_value = "6502")]
     cpu: String,
 
@@ -119,9 +119,16 @@ fn output_path(args: &Args) -> Result<PathBuf, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let cpu = Cpu::parse(&args.cpu)
-        .ok_or_else(|| format!("unknown CPU '{}' (known: 6502, 65c02, 6502x)", args.cpu))?;
+    let cpu = Cpu::parse(&args.cpu).ok_or_else(|| {
+        format!(
+            "unknown CPU '{}' (known: 6502, 65c02, 6502x, 65816)",
+            args.cpu
+        )
+    })?;
     let origin = parse_address(&args.origin).map_err(|e| format!("--origin: {e}"))?;
+    if origin > cpu.max_address() {
+        return Err(format!("--origin: the {cpu} has no address ${origin:06x}"));
+    }
     // Everything about the arguments is settled before any input is read.
     let output_path = output_path(&args)?;
     let reading_stdin = is_dash(&args.input);
@@ -135,7 +142,7 @@ fn run(args: Args) -> Result<(), String> {
         .and_then(decode_source)
         .map_err(|e| format!("{input_name}: {e}"))?;
 
-    let mut asm = Assembler::new(cpu, u32::from(origin));
+    let mut asm = Assembler::new(cpu, origin);
     asm.include_paths.clone_from(&args.include_paths);
     if !reading_stdin {
         asm.source_root = args.input.parent().map(Path::to_path_buf);
@@ -186,7 +193,8 @@ fn run(args: Args) -> Result<(), String> {
     // reverse does not hold; a table whose image could not be written
     // stays.
     if let Some(sym_path) = &args.sym {
-        fs::write(sym_path, symbol_table(&assembled.symbols, &input_name))
+        let table = symbol_table(&assembled.symbols, &input_name, assembled.cpu.max_address());
+        fs::write(sym_path, table)
             .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;
     }
     write_output(&output_path, &output_data)?;
