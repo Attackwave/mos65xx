@@ -164,6 +164,7 @@ copy:   ldy #0
 ```
 
 - A local label is entered in the symbol table as `scope@name` (`clear@loop`), and that name reaches it from another scope. Diagnostics use it too.
+- A local label needs a label above it. Before the first label of a source it is an error.
 - Only a label opens a scope; an equate does not. A label that a macro or an included file defines opens one like any other.
 - An equate cannot be local.
 - A macro parameter does not replace the name of a local label in the macro body. An `@name` passed as an argument is looked up where the body uses it.
@@ -231,7 +232,7 @@ The input is read as raw bytes, from a file or stdin (`-`). An empty input is an
 
 Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
-`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. It refuses to replace the image or a symbol file it reads.
+`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. An output that names the image or a symbol file the run reads is refused, and the file is created only when the run has succeeded.
 
 ### Options
 
@@ -271,7 +272,7 @@ A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`),
 
 A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
 
-`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image, so a run that cannot write it leaves no image behind.
+`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
 
 ## Library Usage
 

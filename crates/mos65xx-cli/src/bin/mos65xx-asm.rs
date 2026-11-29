@@ -182,7 +182,9 @@ fn run(args: Args) -> Result<(), String> {
             .into_bytes(),
     };
     // The image is written last: a run that cannot write its symbol table
-    // fails without leaving an image behind that looks like a success.
+    // does not touch the image, so a new image always has its table. The
+    // reverse does not hold; a table whose image could not be written
+    // stays.
     if let Some(sym_path) = &args.sym {
         fs::write(sym_path, symbol_table(&assembled.symbols, &input_name))
             .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;

@@ -150,6 +150,14 @@ fn the_source_is_never_overwritten() {
     s.file("prog.s", source);
     let out = s.run(ASM, &["prog.s", "-o", "out.bin", "--sym", "./out.bin"]);
     fails_with(&out, "are the same file");
+    // A second name for the same file is still the source.
+    #[cfg(unix)]
+    {
+        fs::hard_link(s.0.join("prog.s"), s.0.join("alias.bin")).unwrap();
+        let out = s.run(ASM, &["prog.s", "-o", "alias.bin"]);
+        fails_with(&out, "overwrite the source");
+        assert_eq!(s.read("prog.s"), source.as_bytes());
+    }
     fails_with(&s.run(ASM, &["prog.s", "--sym", "-"]), "not `-`");
     assert!(!s.exists("-"));
 }
@@ -203,6 +211,12 @@ fn the_disassembler_writes_to_a_file() {
         vec!["prog.bin", "--symbols", "names.sym", "-o", "names.sym"],
     ] {
         fails_with(&s.run(DISASM, &args), "would overwrite the input");
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(s.0.join("prog.bin"), s.0.join("alias.lst")).unwrap();
+        let out = s.run(DISASM, &["prog.bin", "-o", "alias.lst"]);
+        fails_with(&out, "would overwrite the input");
     }
     assert_eq!(s.read("prog.bin"), IMAGE);
     assert_eq!(s.read("names.sym"), b"$c000 start\n");

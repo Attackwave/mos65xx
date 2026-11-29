@@ -139,7 +139,7 @@ fn run(args: Args) -> Result<(), String> {
     match written {
         // The reader closed the pipe (`| head`, `| grep -q`): the listing
         // was cut short on purpose, so it is not an error.
-        Err(e) if output.is_none() && e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         other => other.map_err(|e| format!("cannot write {shown}: {e}")),
     }
 }

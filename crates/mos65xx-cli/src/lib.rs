@@ -66,7 +66,18 @@ fn resolved(p: &Path) -> PathBuf {
 }
 
 /// Whether two paths name the same file, existing or not.
+///
+/// Two files that exist are compared by identity where the platform tells
+/// it, which also sees through hard links; elsewhere, and for a file that
+/// does not exist yet, the resolved paths decide.
 pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
     resolved(a) == resolved(b)
 }
 
@@ -80,6 +91,9 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
     // Case-insensitive order, ties broken by the exact name, so the file
     // is stable across runs.
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.to_string()));
+    // The title is a file name and may contain anything; it has to stay
+    // on its comment line.
+    let title = title.replace(['\n', '\r'], " ");
     let mut out = format!("; Symbol table for {title}\n\n");
     for name in names {
         let value = symbols[name];
@@ -202,7 +216,12 @@ mod tests {
         .into_iter()
         .map(|(name, value)| (name.to_string(), value))
         .collect();
-        let text = symbol_table(&symbols, "t.s");
+        // A file name can hold a line break; the title must not.
+        let text = symbol_table(&symbols, "t\nmain = $1\r.s");
+        assert!(
+            text.starts_with("; Symbol table for t main = $1 .s\n"),
+            "{text}"
+        );
         assert!(text.contains("; BAUD"), "{text}");
         assert!(text.contains("; NEG"), "{text}");
         let names: Vec<(u16, String)> = entries(&text)

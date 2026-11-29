@@ -42,7 +42,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mos65xx_core::errors::Diagnostic;
-use mos65xx_core::tokens::{is_ident, is_symbol_name, split_args, split_label, strip_comment};
+use mos65xx_core::tokens::{
+    is_ident, is_local_name, is_symbol_name, split_args, split_label, strip_comment,
+};
 
 use crate::expr::{Lookup, eval_expr};
 
@@ -177,6 +179,10 @@ fn lines_of(source: &str, file: &Arc<str>) -> Vec<Line> {
         .lines()
         .enumerate()
         .filter_map(|(i, raw)| Line::new(file, i + 1, raw))
+        // One line more than the budget allows is enough for the budget
+        // to refuse the file. Holding every line of a file of very short
+        // lines would take a multiple of the file's size.
+        .take(MAX_EXPANDED_LINES + 1)
         .collect()
 }
 
@@ -420,9 +426,16 @@ fn find_end(lines: &[Line], start: usize, open: &str, close: &str) -> Option<usi
 fn define_label(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
     if let Some(name) = line.label() {
         if name.starts_with('@') {
+            if ctx.scope.is_empty() {
+                // It would be stored under a name no reference written
+                // below the first label could spell.
+                ctx.error(
+                    format!("local label `{name}` has no label above it to belong to"),
+                    line,
+                );
             // The name is stored with its scope in front, which costs the
             // scope's length once more.
-            if ctx.spend(0, ctx.scope.len(), line) {
+            } else if ctx.spend(0, ctx.scope.len(), line) {
                 let name = format!("{}{name}", ctx.scope);
                 push_stmt(stmts, line, StmtKind::Label(name));
             }
@@ -518,19 +531,23 @@ fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> 
         } else if depth == 0 && word.starts_with(".else") {
             if word != ".else" && word != ".elseif" {
                 ctx.error(format!("unknown directive `{word}`"), l);
-            } else if has_else {
-                let message = match word {
-                    ".else" => "a second `.else` in the same conditional",
-                    _ => "`.elseif` after the `.else` of the same conditional",
-                };
-                ctx.error(message, l);
             } else {
-                if word == ".else" {
+                if has_else {
+                    let message = match word {
+                        ".else" => "a second `.else` in the same conditional",
+                        _ => "`.elseif` after the `.else` of the same conditional",
+                    };
+                    ctx.error(message, l);
+                } else if word == ".else" {
                     bare(l, ctx);
                     has_else = true;
                 } else if l.label().is_some() {
                     ctx.error("`.elseif` cannot carry a label", l);
+                } else if l.args().is_empty() {
+                    ctx.error("`.elseif` needs a condition", l);
                 }
+                // A misplaced line ends the branch before it as well, so
+                // that it is reported here and not again inside a branch.
                 branches.push(j);
             }
         }
@@ -542,13 +559,13 @@ fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> 
     bare(&lines[end_at], ctx);
 
     branches.push(end_at);
-    for branch in branches.windows(2) {
-        let head = &lines[branch[0]];
-        if head.word == ".else" || eval_condition(head, ctx) {
-            nested(&lines[branch[0] + 1..branch[1]], line, ctx, stmts);
-            break;
-        }
-    }
+    // No branch at all is an empty block: it still is a nesting level, so
+    // that the limit does not depend on the value of a condition.
+    let body = branches
+        .windows(2)
+        .find(|b| lines[b[0]].word == ".else" || eval_condition(&lines[b[0]], ctx))
+        .map_or(&lines[end_at..end_at], |b| &lines[b[0] + 1..b[1]]);
+    nested(body, line, ctx, stmts);
     end_at + 1
 }
 
@@ -557,6 +574,10 @@ fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> 
 fn eval_condition(line: &Line, ctx: &mut Ctx) -> bool {
     let word = line.word.as_str();
     let arg = line.args();
+    if word == ".elseif" && arg.is_empty() {
+        // Reported when the conditional was laid out.
+        return false;
+    }
     let test: fn(i64) -> bool = match word {
         ".ifdef" | ".ifndef" => {
             if !is_ident(arg) {
@@ -762,6 +783,8 @@ fn emit_line(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
         if name == "*" {
             let value = ctx.qualify(value, line);
             push_stmt(stmts, line, StmtKind::Org(value));
+        } else if name.starts_with('@') {
+            ctx.error(format!("an equate cannot be a local label: `{name}`"), line);
         } else if !is_symbol_name(name) {
             ctx.error(reserved(name), line);
         } else if let Some(v) = ctx.eval(value, line)
@@ -953,7 +976,7 @@ fn substitute(
 fn split_equate(text: &str) -> Option<(&str, &str)> {
     if let Some((lhs, rhs)) = text.split_once('=') {
         let lhs = lhs.trim();
-        if lhs == "*" || is_ident(lhs) {
+        if lhs == "*" || is_ident(lhs) || is_local_name(lhs) {
             return Some((lhs, rhs.trim()));
         }
     }
@@ -963,8 +986,8 @@ fn split_equate(text: &str) -> Option<(&str, &str)> {
     let value = rest[sep.len()..].trim();
     // Without a value this is an instruction with an operand, which names
     // no symbol (`equ` is reserved) and is reported as such.
-    (is_ident(name) && sep.eq_ignore_ascii_case("equ") && !value.is_empty())
-        .then_some((name, value))
+    let named = is_ident(name) || is_local_name(name);
+    (named && sep.eq_ignore_ascii_case("equ") && !value.is_empty()).then_some((name, value))
 }
 
 fn push_stmt(stmts: &mut Vec<Stmt>, line: &Line, kind: StmtKind) {
@@ -1174,13 +1197,22 @@ mod tests {
         // one that is reached has to be valid.
         assert_eq!(code(".if 1\nnop\n.elseif nope +\nrts\n.endif\n"), ["nop"]);
         assert!(error(".if 0\n.elseif nope\n.endif\n").contains("undefined symbol"));
-        assert!(error(".if 0\n.elseif\n.endif\n").contains("end of expression"));
+        // A condition that is missing is an error wherever it stands, and
+        // misplaced branches are reported once.
+        for cond in [0, 1] {
+            let all = run(&format!(".if {cond}\nnop\n.elseif\nrts\n.endif\n")).unwrap_err();
+            assert_eq!(all, ["`.elseif` needs a condition"], "{cond}");
+            let src = format!(".if {cond}\n.else\nnop\n.elseif 1\n.else\n.endif\n");
+            let all = run(&src).unwrap_err();
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert!(all[0].contains("`.elseif` after the `.else`"), "{all:?}");
+            assert!(all[1].contains("a second `.else`"), "{all:?}");
+        }
     }
 
     #[test]
     fn local_labels() {
         let src = "\
-@top: bne @top
 main:
 @loop: dex
   bne @loop
@@ -1195,8 +1227,6 @@ sub: lda main@loop
         assert_eq!(
             code(src),
             [
-                "@top:",
-                "bne @top",
                 "main:",
                 "main@loop:",
                 "dex",
@@ -1225,11 +1255,13 @@ sub: lda main@loop
         ));
         // A label in front of a block opens a scope like any other.
         assert_eq!(code("s: .if 1\n@x: nop\n.endif\n"), ["s:", "s@x:", "nop"]);
+        // A local label needs a label to belong to: without one it would
+        // have a name that nothing below the first label could spell.
+        assert!(error("@top: nop\nmain: bne @top\n").contains("no label above it"));
         // Neither an equate nor a qualified name can be a local label.
-        assert!(run("@x = 1\n").is_ok_and(|(stmts, equ)| {
-            equ.is_empty()
-                && matches!(&stmts[0].kind, StmtKind::Ins { mnemonic, .. } if mnemonic == "@x")
-        }));
+        for equate in ["s:\n@x = 1\n", "s:\n@x equ 1\n"] {
+            assert!(error(equate).contains("an equate cannot be a local label"));
+        }
         assert_eq!(code("main@x: nop\n"), ["main@x: nop"]);
         assert!(error("x: .else\n").contains("without a matching"));
     }
@@ -1286,6 +1318,12 @@ main:
         assert!(error(&nest(MAX_BLOCK_DEPTH + 1)).contains("nested deeper"));
         // Far beyond the limit, and not taken: still no deep recursion.
         assert!(error(&nest(50_000)).contains("nested deeper"));
+        // The limit does not depend on whether a branch is taken.
+        for inner in [".if 0\nnop\n.endif\n", ".if 0\n.elseif 0\nnop\n.endif\n"] {
+            let wrap = |n: usize| format!("{}{inner}{}", ".if 1\n".repeat(n), ".endif\n".repeat(n));
+            assert!(code(&wrap(MAX_BLOCK_DEPTH - 1)).is_empty());
+            assert!(error(&wrap(MAX_BLOCK_DEPTH)).contains("nested deeper"));
+        }
         assert_eq!(
             code(&format!(".if 0\n{}.endif\nrts\n", nest(50_000))),
             ["rts"]
@@ -1394,6 +1432,13 @@ main:
         );
         let e = error(".macro m p\nm p+p+p+p+p+p+p+p\n.endmacro\nm 1\n");
         assert!(e.contains("expands to more"), "{e}");
+        // More lines than the budget has are not even held in memory.
+        let many = "x\n".repeat(MAX_EXPANDED_LINES + 5);
+        assert_eq!(
+            lines_of(&many, &Arc::from("f")).len(),
+            MAX_EXPANDED_LINES + 1
+        );
+        assert!(error(&many).contains("expands to more"));
         // Lines (of statements that emit nothing, or the size of the
         // program would end the run first).
         assert!(error(".rept 1000000\n.org 0\n.org 0\n.endr\n").contains("expands to more"));
