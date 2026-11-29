@@ -1,5 +1,5 @@
 //! Round trip: disassemble an image into source, assemble that source, and
-//! require the result to be byte-for-byte the image.
+//! require the result to be byte-for-byte the image, at the same address.
 
 use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::generate_binary;
@@ -8,16 +8,40 @@ use mos65xx_disasm::disassembler::Disassembler;
 
 const CPUS: [Cpu; 3] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X];
 
-fn roundtrip(cpu: Cpu, origin: u32, image: &[u8]) {
-    let mut dis = Disassembler::new(image.to_vec(), origin);
-    dis.set_cpu(cpu);
+/// Assemble what `dis` renders and compare it with `image` at `origin`.
+fn check(dis: &Disassembler, cpu: Cpu, origin: u16, image: &[u8]) {
     let src = dis.source();
-
-    let mut asm = Assembler::new(cpu, 0);
+    // The origin of the assembler is deliberately a different one: the
+    // source has to place itself.
+    let mut asm = Assembler::new(cpu, 0x0300);
     asm.assemble("roundtrip.s", &src)
         .unwrap_or_else(|_| panic!("{cpu} at ${origin:04x}: {:#?}\n{src}", asm.diags));
-    let out = generate_binary(&asm.result.runs).unwrap();
-    assert_eq!(out, image, "{cpu} at ${origin:04x}:\n{src}");
+    let runs = &asm.result.runs;
+    assert_eq!(
+        generate_binary(runs).unwrap(),
+        image,
+        "{cpu} at ${origin:04x}:\n{src}"
+    );
+    let start = runs.iter().map(|r| r.pc).min();
+    assert_eq!(start, Some(u32::from(origin)), "{cpu}:\n{src}");
+}
+
+fn roundtrip(cpu: Cpu, origin: u16, image: &[u8]) {
+    let mut dis = Disassembler::new(image.to_vec(), origin).unwrap();
+    dis.set_cpu(cpu);
+    check(&dis, cpu, origin, image);
+}
+
+/// A small deterministic generator (xorshift64).
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 >> 16
+    }
 }
 
 #[test]
@@ -54,7 +78,7 @@ fn every_opcode_with_boundary_operands() {
     // lines and outside the image, and wrap around the address space at
     // the first and last origin.
     for cpu in CPUS {
-        for origin in [0x0000, 0x0200, 0xFFF0] {
+        for origin in [0x0000, 0x0200, 0xFFFA] {
             for opcode in 0..=255u8 {
                 for [lo, hi] in OPERANDS {
                     roundtrip(cpu, origin, &[0xEA, opcode, lo, hi, 0xEA, 0xEA]);
@@ -67,33 +91,42 @@ fn every_opcode_with_boundary_operands() {
 /// Arbitrary bytes, as in the data areas of a real image.
 #[test]
 fn pseudo_random_images() {
-    let mut state = 0x2545_F491_4F6C_DD1Du64;
-    let mut next = || {
-        // xorshift64
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 24) as u8
-    };
+    let mut random = Random(0x2545_F491_4F6C_DD1D);
     for cpu in CPUS {
-        for origin in [0x0000, 0x8000, 0xFE00] {
-            let image: Vec<u8> = (0..0x200).map(|_| next()).collect();
+        for origin in [0x0000, 0x8001, 0xFE00] {
+            let image: Vec<u8> = (0..0x200).map(|_| random.next() as u8).collect();
             roundtrip(cpu, origin, &image);
         }
     }
 }
 
+/// Given names anywhere: on lines, inside instructions, outside the
+/// image, and spelled like generated labels, mnemonics or registers.
 #[test]
-fn given_names() {
-    let mut dis = Disassembler::new(vec![0xD0, 0x01, 0xF0, 0x7F, 0xEA], 0x800);
-    for (addr, name) in [(0x803, "inside"), (0x883, "outside"), (0x804, "last")] {
-        dis.add_label(addr, name.to_string());
+fn pseudo_random_images_with_given_names() {
+    const NAMES: [&str; 8] = ["main", "x", "Y", "nop", "L0004", "byte", "loop.1", "_z"];
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for round in 0..400 {
+        let cpu = CPUS[round % 3];
+        let len = 1 + (random.next() % 48) as usize;
+        let origin = match round % 4 {
+            0 => 0,
+            1 => (0x1_0000 - len) as u16,
+            _ => (random.next() % (0x1_0000 - len as u64)) as u16,
+        };
+        let image: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut dis = Disassembler::new(image.clone(), origin).unwrap();
+        dis.set_cpu(cpu);
+        for name in NAMES.iter().take((random.next() % 9) as usize) {
+            // Mostly near the image, so that branches hit the names.
+            let near = u32::from(origin) + (random.next() % (len as u64 + 8)) as u32;
+            let addr = if random.next().is_multiple_of(4) {
+                random.next() as u16
+            } else {
+                near.min(0xFFFF) as u16
+            };
+            dis.add_label(addr, name).unwrap();
+        }
+        check(&dis, cpu, origin, &image);
     }
-    let mut asm = Assembler::new(Cpu::M6502, 0);
-    asm.assemble("names.s", &dis.source())
-        .unwrap_or_else(|_| panic!("{:#?}", asm.diags));
-    assert_eq!(
-        generate_binary(&asm.result.runs).unwrap(),
-        [0xD0, 0x01, 0xF0, 0x7F, 0xEA]
-    );
 }

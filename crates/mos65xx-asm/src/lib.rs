@@ -36,6 +36,11 @@
 
 pub mod assembler;
 mod directives;
+
+pub use directives::{
+    MAX_BLOCK_DEPTH, MAX_ERRORS, MAX_EXPANDED_BYTES, MAX_EXPANDED_LINES, MAX_INCLUDE_DEPTH,
+    MAX_MACRO_DEPTH, MAX_WARNINGS, decode_source,
+};
 pub mod encoder;
 pub mod expr;
 pub mod output;

@@ -29,7 +29,6 @@
 pub mod cpu;
 pub mod errors;
 pub mod opcodes;
-pub mod operands;
 pub mod tokens;
 pub mod utils;
 

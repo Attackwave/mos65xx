@@ -1,13 +1,17 @@
-use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Parser;
+use mos65xx_asm::decode_source;
+use mos65xx_cli::{is_dash, parse_address, parse_symbol_file, read_bounded, report};
 use mos65xx_core::Cpu;
-use mos65xx_core::tokens::is_ident;
-use mos65xx_core::utils::parse_number;
 use mos65xx_disasm::disassembler::Disassembler;
+
+/// An image cannot be larger than the address space.
+const MAX_IMAGE_BYTES: usize = 0x1_0000;
+/// Far more than a symbol file for 65,536 addresses needs.
+const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
 
 #[derive(Parser, Debug)]
 #[command(name = "mos65xx-disasm", version)]
@@ -42,66 +46,8 @@ struct Args {
     symbols: Vec<PathBuf>,
 }
 
-/// Parses an address. 65xx addresses are 16-bit, so the value must fit.
-fn parse_address(s: &str) -> Result<u32, String> {
-    match parse_number(s) {
-        Ok(v @ 0..=0xFFFF) => Ok(v as u32),
-        Ok(v) => Err(format!("address {v} does not fit in 16 bits")),
-        Err(e) => Err(format!("invalid address '{s}': {e}")),
-    }
-}
-
-/// Parses a symbol file: `address name` or `name = address` per line (the
-/// latter is what `mos65xx-asm --sym` writes), blank lines and `#`/`;`
-/// comments ignored. A name has to be an identifier the assembler accepts.
-/// On failure returns the 1-based line and its text.
-fn parse_symbol_file(text: &str) -> Result<Vec<(u32, String)>, (usize, String)> {
-    let mut labels = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let parsed = match line.split_once('=') {
-            Some((name, addr)) => Some((addr.trim(), name.trim())),
-            None => line.split_once(char::is_whitespace),
-        }
-        .and_then(|(addr, name)| {
-            let name = name.trim();
-            let addr = parse_address(addr.trim()).ok()?;
-            is_ident(name).then(|| (addr, name.to_string()))
-        });
-        match parsed {
-            Some(label) => labels.push(label),
-            None => return Err((index + 1, line.to_string())),
-        }
-    }
-    Ok(labels)
-}
-
-/// `-` means stdin, as documented in the README. Everything else is a
-/// filesystem path — including `./-`, which is the escape hatch for a file
-/// literally named `-`.
-fn is_stdin_path(p: &Path) -> bool {
-    p.as_os_str() == "-"
-}
-
-/// Reads the input image, either from stdin (`-`) or from a file. stdin is
-/// read as raw bytes, not text: the input is a binary image.
-fn read_input(path: &Path) -> Result<Vec<u8>, String> {
-    if is_stdin_path(path) {
-        let mut data = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut data)
-            .map_err(|e| format!("cannot read stdin: {}", e))?;
-        Ok(data)
-    } else {
-        fs::read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))
-    }
-}
-
-fn input_display(path: &Path) -> String {
-    if is_stdin_path(path) {
+fn display(path: &Path) -> String {
+    if is_dash(path) {
         "<stdin>".to_string()
     } else {
         path.display().to_string()
@@ -111,43 +57,45 @@ fn input_display(path: &Path) -> String {
 fn run(args: Args) -> Result<(), String> {
     let cpu = Cpu::parse(&args.cpu)
         .ok_or_else(|| format!("unknown CPU '{}' (known: 6502, 65c02, 6502x)", args.cpu))?;
-    let start_addr = parse_address(&args.address)?;
+    let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
 
-    let data = read_input(&args.input)?;
+    let input = display(&args.input);
+    let data = read_bounded(&args.input, MAX_IMAGE_BYTES).map_err(|e| format!("{input}: {e}"))?;
     if data.is_empty() {
-        return Err(format!("empty input: {}", input_display(&args.input)));
+        return Err(format!("empty input: {input}"));
     }
-    if start_addr as usize + data.len() > 0x10000 {
-        return Err(format!(
-            "{} bytes at ${start_addr:04x} do not fit the 64K address space",
-            data.len()
-        ));
-    }
-
-    let mut dis = Disassembler::new(data, start_addr);
+    let mut dis = Disassembler::new(data, start_addr).map_err(|e| format!("{input}: {e}"))?;
     dis.set_cpu(cpu);
+
     for path in &args.symbols {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
-        let labels = parse_symbol_file(&text).map_err(|(line, text)| {
+        let name = path.display();
+        let text = read_bounded(path, MAX_SYMBOL_FILE_BYTES)
+            .and_then(decode_source)
+            .map_err(|e| format!("{name}: {e}"))?;
+        let entries = parse_symbol_file(&text).map_err(|bad| {
             format!(
-                "{}:{}: expected 'address name' or 'name = address', got: {}",
-                path.display(),
-                line,
-                text
+                "{name}:{}: expected 'address name' or 'name = address', got: {}",
+                bad.line, bad.text
             )
         })?;
-        for (addr, name) in labels {
-            dis.add_label(addr, name);
+        for entry in entries {
+            dis.add_label(entry.addr, &entry.name)
+                .map_err(|e| format!("{name}:{}: {e}", entry.line))?;
         }
     }
 
     let mut out = std::io::stdout().lock();
     let written = (|| -> std::io::Result<()> {
         if args.source {
-            out.write_all(dis.source().as_bytes())?;
+            return out.write_all(dis.source().as_bytes());
         }
-        for line in dis.disassemble().iter().filter(|_| !args.source) {
+        let lines = dis.disassemble();
+        // A name that falls on no line still appears in operands; say
+        // where it points.
+        for (addr, name) in dis.unplaced_labels(&lines) {
+            writeln!(out, "{name} = ${addr:04x}")?;
+        }
+        for line in &lines {
             if let Some(label) = &line.label {
                 writeln!(out, "{label}:")?;
             }
@@ -158,22 +106,22 @@ fn run(args: Args) -> Result<(), String> {
                 writeln!(out, "{:04x}:  {}", line.address, line.text)?;
             }
         }
-        out.flush()
-    })();
+        Ok(())
+    })()
+    .and_then(|()| out.flush());
     match written {
         // The reader closed the pipe (`| head`, `| grep -q`): the listing
         // was cut short on purpose, so it is not an error.
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-        other => other.map_err(|e| format!("cannot write to stdout: {}", e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.map_err(|e| format!("cannot write to stdout: {e}")),
     }
-    Ok(())
 }
 
 fn main() {
     let args = Args::parse();
 
     if let Err(e) = run(args) {
-        eprintln!("error: {e}");
+        report(format_args!("error: {e}"));
         process::exit(1);
     }
 }

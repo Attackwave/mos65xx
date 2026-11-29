@@ -9,6 +9,7 @@ A two-pass assembler and a linear disassembler for the MOS 6502 family of proces
 - **Preprocessor**: includes, conditional assembly, macros with parameters, repeat blocks, equates.
 - **Output formats**: flat binary, Motorola S-Record (`S0`/`S1`/`S9`), Intel HEX.
 - **Round trip**: `mos65xx-disasm --source` followed by `mos65xx-asm` with the same CPU reproduces the input image exactly.
+- **Untrusted input**: neither a source file nor an image can make the tools panic, hang, or use memory without bound.
 - **No dependencies** in the three library crates; the command-line tools add `clap`.
 
 ## Building
@@ -57,29 +58,49 @@ mos65xx-asm -o - - < hello.s        # binary image on stdout
 | `--sym FILE` | Write the symbol table to FILE |
 | `--Werror` | Treat warnings as errors; no output is written |
 
+The assembler refuses to write its output or its symbol table over the source file. That matters most for the default output name: a source called `game.bin` would otherwise be replaced by its own image.
+
 ### Output
 
 The binary image runs from the lowest to the highest address the program writes to. Gaps in between are filled with `$FF`. The load address is not stored in the file. The S-Record and Intel HEX formats carry addresses and contain only the bytes written.
 
-Writing the same address twice is an error in all three formats, and so is anything beyond `$FFFF`.
+Writing to an address twice is an error, and so is anything beyond `$FFFF`. A source that emits no bytes at all is an error too.
+
+The summary line counts the bytes of the program, not of the file: `Assembled N instructions, M bytes -> path`.
 
 ### Diagnostics
 
-Diagnostics go to stderr, one per line, as `file:line: error: message`. After them comes a summary, and the exit code is 1:
+Diagnostics go to stderr, one per line, as `file:line: error: message`. A diagnostic raised while a macro is being expanded carries the line of the call and ends in ``(in macro `name`)``. After the diagnostics comes a summary, and the exit code is 1:
 
 ```
 error: hello.s: 2 error(s), 1 warning(s), no output written
 ```
 
-On success the summary is `Assembled N instructions, M bytes -> path` on stderr and the exit code is 0.
+Reporting stops after 100 errors, and after 100 warnings further warnings are dropped. On success the exit code is 0.
 
 ### Syntax
 
 - A label is an identifier followed by `:`. An identifier starts with a letter or `_` and continues with letters, digits, `_` or `.`. Symbol names are case-sensitive; mnemonics, directives and macro names are not.
+- `a` and `equ` are reserved words and cannot be symbols, in any case: `a` names the accumulator, and `equ` defines an equate.
 - `;` starts a comment.
-- Operands: `#expr` immediate, `expr` zero-page or absolute, `expr,x` / `expr,y` indexed, `(expr,x)` indexed-indirect, `(expr),y` indirect-indexed, `(expr)` indirect, `a` for the accumulator. A branch takes its target address; `BBRn`/`BBSn` take `zp, target`.
 - Numbers: `$hex`, `0xhex`, `%binary`, decimal, and `'c'` for the code of one ASCII character. `*` is the address of the current statement.
-- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then unary `-` and `!` (logical not). Parentheses group. Arithmetic is 64-bit; a result is range-checked where it is used.
+- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then unary `-` and `!` (logical not). Parentheses group. Arithmetic is 64-bit, and a result that does not fit is an error. A value is range-checked where it is used.
+
+### Operands
+
+| Form | Meaning |
+|------|---------|
+| (none) | Implied, or the accumulator where the instruction has that form (`asl`) |
+| `a` | The accumulator |
+| `#expr` | Immediate |
+| `expr` | Zero-page or absolute address; the target of a branch |
+| `expr,x` `expr,y` | Indexed |
+| `(expr,x)` | Indexed-indirect; `jmp (expr,x)` on the 65C02 |
+| `(expr),y` | Indirect-indexed |
+| `(expr)` | Indirect: `jmp (expr)`, and the zero-page form of the 65C02 |
+| `expr, expr` | `BBRn`/`BBSn`: zero-page address and branch target |
+
+Blanks around commas and parentheses do not matter. An operand counts as parenthesized only when its opening parenthesis closes at its last character: `lda (2)+(3)` loads from address 5.
 
 ### Zero page or absolute
 
@@ -90,7 +111,7 @@ An address operand takes the zero-page form when its value is known and below `$
 
 ### Branches
 
-A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach the other end.
+A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach an address at the other end.
 
 ### Directives
 
@@ -104,7 +125,7 @@ A branch reaches 127 bytes forward and 128 back from the instruction that follow
 | `.long` / `.dc.l` | Data, four bytes per value, low byte first |
 | `.ds count[, fill]` / `.block` | Emit `count` bytes of `fill` (default 0) |
 | `.incbin "FILE"` | Insert a file's bytes |
-| `.include "FILE"` | Insert another source file (nesting up to 16 deep) |
+| `.include "FILE"` | Process another source file in place |
 | `.if expr` | Assemble the block if `expr` is not zero |
 | `.ifeq` `.ifne` `.ifgt` `.iflt` `.ifge` `.ifle expr` | Assemble the block if `expr` compares with zero as named |
 | `.ifdef name`, `.ifndef name` | Assemble the block if the equate `name` exists, or does not |
@@ -113,11 +134,32 @@ A branch reaches 127 bytes forward and 128 back from the instruction that follow
 | `.rept expr` … `.endr` | Repeat the block |
 | `.warn "MSG"`, `.error "MSG"` | Emit a diagnostic |
 
-A macro is called by its name, followed by comma-separated arguments. Each argument replaces its parameter wherever the parameter appears as a whole word in the body. A missing argument is replaced by nothing. Macro bodies may contain labels, conditionals and other macro calls.
+A label may stand in front of any statement, including `.if`, `.rept` and `.include`. The lines that only structure a block (`.else`, `.endif`, `.endr`, `.macro`, `.endmacro`) take neither a label nor trailing text.
 
-`.include` looks for the file next to the including file, then relative to the working directory, then in each `-I` directory. `.incbin` looks next to the main source file, then relative to the working directory.
+Data values are unsigned and must fit their size: `.byte` takes 0 to 255. Strings are for `.byte` only.
 
-Data values are unsigned and must fit their size: `.byte` takes 0 to 255.
+### Conditionals
+
+The branch that is not taken is skipped without being read: nothing in it is parsed, defined or included. There is no `.elseif`; nest a second `.if` in the `.else` branch.
+
+### Includes
+
+An `.include` is carried out when the line is reached, so it can depend on a condition, and an include guard works:
+
+```
+.ifndef DEFS_INC
+DEFS_INC = 1
+SCREEN = $0400
+.endif
+```
+
+`.include` looks for the file next to the including file, then relative to the working directory, then in each `-I` directory. `.incbin` looks next to the main source file, then relative to the working directory. Both read regular files only. A block cannot start in one file and end in another.
+
+### Macros
+
+A macro is called by its name, followed by comma-separated arguments. A comma inside parentheses or inside a string does not separate arguments; every other comma does, so `m ($12),y` passes two arguments. An argument may be empty (`m , 2`), and a parameter without an argument is replaced by nothing.
+
+Each argument replaces its parameter wherever the parameter stands in the body as a whole identifier. Strings, character literals, numbers (`$a`, `0xa`) and directive names are left alone. Macro bodies may contain labels, conditionals, includes and other macro calls.
 
 ### What is evaluated when
 
@@ -127,18 +169,23 @@ Everything else (operands, data values, `.org`, `.ds`) can use labels. `.org` an
 
 ### Limits
 
-These hold whatever the source contains, so a hostile source cannot exhaust memory or the stack:
+These hold whatever the source contains:
 
 - The location counter cannot pass `$10000`, and a program cannot emit more than 64K bytes.
-- Includes, macro calls and repeats together expand to at most 1,000,000 lines.
-- Macro calls nest at most 32 deep, includes 16, parentheses and unary operators in an expression 64.
+- A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes, and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line.
+- Conditionals, repeats, macro calls and includes nest at most 64 deep in total; macro calls at most 32 and includes at most 16 among them.
+- Parentheses and unary operators in an expression nest at most 64 deep.
+- The source file itself, and each file read by `.include`, is read up to the 32 MiB budget and no further; `.incbin` reads at most 64K.
+
+Within these limits the assembler needs less than a gigabyte of memory and a few seconds.
 
 ### Not supported
 
 - Low-byte and high-byte operators (`<expr`, `>expr`). Use `expr & $ff` and `expr >> 8`.
-- The character literals `';'`, `','` and `'"'`, and escapes in strings. Use the numeric code.
+- The character literals `';'` and `','`, which the comment and argument splitting take for a comment and a separator, and `'"'` in a line that also has a comment or a string. Use the numeric code.
+- Escapes in strings, and strings containing `"`.
 - Local or anonymous labels.
-- A symbol named `a` as an address operand: a bare `a` is the accumulator.
+- `.elseif`.
 
 ## Disassembler (mos65xx-disasm)
 
@@ -156,7 +203,9 @@ mos65xx-disasm --cpu 65c02 -a '$c000' --source program.bin > program.s
 mos65xx-asm -c 65c02 program.s -o again.bin   # identical to program.bin
 ```
 
-The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`.
+The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`. No more than 64K is ever read.
+
+Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
 ### Options
 
@@ -183,7 +232,7 @@ A line is printed as `.byte` whenever its instruction form would not assemble ba
 
 ### Symbol File Format
 
-One entry per line, either `address name` or `name = address` (the latter is what `mos65xx-asm --sym` writes). Addresses accept `$hex`, `0xhex`, or decimal. Names follow the assembler's identifier rule. Blank lines and lines starting with `#` or `;` are ignored. If an address is named more than once, the last name wins.
+One entry per line, either `address name` or `name = address`. Addresses accept `$hex`, `0xhex`, or decimal, up to `$FFFF`. Blank lines and lines starting with `#` or `;` are ignored.
 
 ```
 $1000 main
@@ -191,7 +240,11 @@ $1000 main
 1024 start
 ```
 
-A name is used for the line at its address and for branches to it. In `--source` mode, a name that does not fall on a line is defined as an equate at the top, so that references to it still assemble. Reassembly fails if two names are equal or a name collides with a generated label.
+A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`), and no two addresses can share a name; the file is rejected otherwise, with the line at fault. Naming an address twice is allowed, and the last name wins.
+
+A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
+
+`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values are written as comments, so the file can be passed to `--symbols` as it is.
 
 ## Library Usage
 
@@ -205,12 +258,14 @@ let mut asm = Assembler::new(Cpu::M65C02, 0xC000);
 asm.assemble("main.s", "    lda #1\n    sta $0200\n").unwrap();
 let image = generate_binary(&asm.result.runs).unwrap();
 
-let mut dis = Disassembler::new(image, 0xC000);
+let mut dis = Disassembler::new(image, 0xC000).unwrap();
 dis.set_cpu(Cpu::M65C02);
 print!("{}", dis.source());
 ```
 
 `mos65xx-core` owns the CPU levels, the opcode tables and the line tokenizer. `mos65xx-asm` owns the preprocessor, the expression evaluator, the encoder and the output writers. `mos65xx-disasm` owns the decoder and the listing and source generator.
+
+`Assembler::file_access` switches `.include` and `.incbin` off, for assembling a source that must not reach the file system. `Disassembler::new` and `Disassembler::add_label` reject an image or a name that could not be assembled again, so `Disassembler::source` keeps its round-trip promise for every value it can be called on.
 
 ## Tests
 
@@ -220,17 +275,21 @@ cargo test
 
 - Unit tests in every crate.
 - Opcode listings for five CPU variants in `crates/mos65xx-asm/tests/goldens/`: each `.s` must assemble to its `.ref`. These files come from another project and have their own license; see the `README.md` in that directory.
-- Round-trip tests in `crates/mos65xx-disasm/tests/roundtrip.rs`: every opcode at every CPU level with operands on the boundaries of the assembler's mode selection, plus pseudo-random images, must survive disassembly and reassembly unchanged.
+- `crates/mos65xx-asm/tests/includes.rs`: `.include` and `.incbin` against real files.
+- `crates/mos65xx-disasm/tests/roundtrip.rs`: every opcode at every CPU level with operands on the boundaries of the assembler's mode selection, pseudo-random images, and images with given names must survive disassembly and reassembly unchanged, at the same address.
+- `crates/mos65xx-cli/tests/cli.rs`: both binaries as processes, with files, pipes and exit codes.
 
 ### Fuzzing
 
 Three [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets live in `fuzz/` and need a nightly toolchain:
 
 ```sh
-cargo +nightly fuzz run assembler_pipeline   # arbitrary source text
-cargo +nightly fuzz run disassemble          # arbitrary images
-cargo +nightly fuzz run roundtrip            # disassemble, reassemble, compare
+cargo +nightly fuzz run assembler_pipeline   # arbitrary source text, file access off
+cargo +nightly fuzz run disassemble          # arbitrary images: the lines cover the image
+cargo +nightly fuzz run roundtrip            # disassemble with given names, reassemble, compare
 ```
+
+The fuzzer's default input size is a few kilobytes. Limits that only a larger source can reach, such as nesting depth, are covered by unit tests instead.
 
 ## License
 

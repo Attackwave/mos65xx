@@ -13,8 +13,9 @@
 //! `*` in primary position is the current location counter. Numbers are
 //! `$hex`, `0xhex`, `%bin`, `'c'`, or decimal. Evaluation is done against a
 //! closure so the assembler decides what a name means (defined symbol,
-//! forward reference, or undefined) per pass. Arithmetic is 64-bit and
-//! wraps; the caller range-checks the result for its field.
+//! forward reference, or undefined) per pass. Arithmetic is 64-bit; a
+//! result that does not fit is an error, never a wrapped value. The caller
+//! range-checks the result for its field.
 
 use mos65xx_core::utils::parse_number;
 
@@ -26,6 +27,8 @@ pub enum Lookup {
     /// Never defined.
     Undefined,
 }
+
+const OVERFLOW: &str = "arithmetic overflow";
 
 /// Nesting limit for parentheses and unary operators. The parser is
 /// recursive, so unbounded nesting would overflow the stack.
@@ -66,11 +69,11 @@ impl Parser<'_> {
             match self.peek() {
                 Some(b'+') => {
                     self.pos += 1;
-                    value = value.wrapping_add(self.shift()?);
+                    value = value.checked_add(self.shift()?).ok_or(OVERFLOW)?;
                 }
                 Some(b'-') => {
                     self.pos += 1;
-                    value = value.wrapping_sub(self.shift()?);
+                    value = value.checked_sub(self.shift()?).ok_or(OVERFLOW)?;
                 }
                 _ => return Ok(value),
             }
@@ -93,7 +96,17 @@ impl Parser<'_> {
             if !(0..64).contains(&count) {
                 return Err(format!("shift count out of range: {count}"));
             }
-            value = if left { value << count } else { value >> count };
+            value = if left {
+                // There is no checked shift of the value itself: test that
+                // no bit was lost.
+                let shifted = value << count;
+                if shifted >> count != value {
+                    return Err(OVERFLOW.into());
+                }
+                shifted
+            } else {
+                value >> count
+            };
         }
     }
 
@@ -107,10 +120,10 @@ impl Parser<'_> {
             self.pos += 1;
             let rhs = self.unary()?;
             value = match op {
-                b'*' => value.wrapping_mul(rhs),
+                b'*' => value.checked_mul(rhs).ok_or(OVERFLOW)?,
                 b'/' | b'%' if rhs == 0 => return Err("division by zero".into()),
-                b'/' => value.wrapping_div(rhs),
-                b'%' => value.wrapping_rem(rhs),
+                b'/' => value.checked_div(rhs).ok_or(OVERFLOW)?,
+                b'%' => value.checked_rem(rhs).ok_or(OVERFLOW)?,
                 b'&' => value & rhs,
                 b'|' => value | rhs,
                 _ => value ^ rhs,
@@ -125,11 +138,11 @@ impl Parser<'_> {
         };
         self.pos += 1;
         let value = self.nested(Self::unary)?;
-        Ok(if op == b'-' {
-            value.wrapping_neg()
+        if op == b'-' {
+            value.checked_neg().ok_or_else(|| OVERFLOW.into())
         } else {
-            (value == 0) as i64
-        })
+            Ok((value == 0) as i64)
+        }
     }
 
     /// Run a recursive rule one nesting level down.
@@ -282,8 +295,20 @@ mod tests {
 
     #[test]
     fn hostile_input_is_an_error_not_a_crash() {
-        assert_eq!(ev("-(1<<63)"), i64::MIN);
-        assert_eq!(ev("(1<<63)/-1"), i64::MIN);
+        assert_eq!(ev("1<<62"), 1 << 62);
+        assert_eq!(ev("-(1<<62)-(1<<62)"), i64::MIN);
+        for overflow in [
+            "1<<63",
+            "3<<62",
+            "$7FFFFFFFFFFFFFFF + 1",
+            "0 - $7FFFFFFFFFFFFFFF - 2",
+            "$4000000000000000 * 4",
+            "-(0 - $7FFFFFFFFFFFFFFF - 1)",
+            "(0 - $7FFFFFFFFFFFFFFF - 1) / -1",
+            "(0 - $7FFFFFFFFFFFFFFF - 1) % -1",
+        ] {
+            assert_eq!(eval(overflow), Err(OVERFLOW.to_string()), "{overflow}");
+        }
         assert!(eval("1<<64").is_err());
         assert!(eval("1>>-1").is_err());
         assert!(eval("1/0").is_err());
