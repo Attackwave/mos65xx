@@ -27,12 +27,17 @@ jobs:
   version:
     name: Determine version
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.pick.outputs.version }}
       release: ${{ steps.pick.outputs.release }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: a tagged commit has to be on main.
+          fetch-depth: 0
 
       - name: Pick the version
         id: pick
@@ -44,6 +49,12 @@ jobs:
           set -eu
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
             version="${GITHUB_REF_NAME#v}"
+            # Only what reached main through a pull request, and so passed
+            # its checks, is released.
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "the tagged commit is not on main" >&2
+              exit 1
+            fi
           else
             title=$(printf '%s\n' "$HEAD_MESSAGE" | head -n 1)
             version=$(printf '%s\n' "$title" | sed -nE 's/^Release ([0-9]+\.[0-9]+\.[0-9]+)( \(#[0-9]+\))?$/\1/p')
@@ -52,11 +63,17 @@ jobs:
               echo "release=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
               echo "v$version is already tagged, nothing to release"
               echo "release=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+          fi
+          # The version reaches file names and scripts below: digits and
+          # dots only.
+          if ! printf '%s\n' "$version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "not a version: $version" >&2
+            exit 1
           fi
           # The binaries report the workspace version; a release whose tag
           # disagrees with it is stopped here, before anyone is asked to
@@ -74,9 +91,12 @@ jobs:
     needs: version
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment: release
     steps:
-      - run: echo "Release approved for v${{ needs.version.outputs.version }}"
+      - env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: echo "Release approved for v$VERSION"
 
   build:
     needs: [version, approve]
@@ -86,10 +106,10 @@ jobs:
       fail-fast: false
       matrix:
         # `name` is the platform as it appears in the archive's file name.
-        # Every target is built on a runner of its own architecture, so
-        # the smoke test below runs the binaries it ships. Linux links
-        # against musl: a static binary runs on any distribution, where a
-        # glibc one fails on anything older than the runner's.
+        # The tests and the smoke test run the binaries that ship: natively,
+        # and for macOS x86_64 under Rosetta on the arm64 runner. Linux
+        # links against musl: a static binary runs on any distribution,
+        # where a glibc one fails on anything older than the runner's.
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
@@ -113,7 +133,9 @@ jobs:
             suffix: ''
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +148,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # The release is built from a tree that passed CI, but by a newer
+      # toolchain and for targets CI does not test: the tests run again
+      # here, on the code as it ships.
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
 
       - name: Smoke-test the binaries
         shell: bash
@@ -147,11 +175,10 @@ jobs:
           fi
           "$bindir/mos65xx-disasm${{ matrix.suffix }}" smoke.bin | grep -qi 'lda'
           # The built binaries must report the version being released.
-          version="${{ needs.version.outputs.version }}"
           for tool in mos65xx-asm mos65xx-disasm; do
             reported=$("$bindir/$tool${{ matrix.suffix }}" --version)
-            if [ "$reported" != "$tool $version" ]; then
-              echo "$tool reports '$reported', release is $version" >&2
+            if [ "$reported" != "$tool $VERSION" ]; then
+              echo "$tool reports '$reported', release is $VERSION" >&2
               exit 1
             fi
           done
@@ -161,8 +188,9 @@ jobs:
         shell: bash
         run: |
           set -eu
-          staging="mos65xx-${{ needs.version.outputs.version }}-${{ matrix.name }}"
+          staging="mos65xx-${VERSION}-${{ matrix.name }}"
           mkdir -p "$staging"
+          # The binaries the smoke test ran, stripped by the build itself.
           for bin in mos65xx-asm mos65xx-disasm; do
             cp "target/${{ matrix.target }}/release/${bin}${{ matrix.suffix }}" "$staging/"
           done
@@ -170,15 +198,9 @@ jobs:
           # of bare executables says nothing about its own terms. No `|| true`
           # here: if either file goes missing the release should fail loudly.
           cp README.md LICENSE "$staging/"
-
-          # Strip on the platforms where it is reliable. Windows MSVC keeps
-          # its debug info in a separate .pdb that is not shipped, so there
-          # is nothing to strip there.
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            strip "$staging"/mos65xx-asm "$staging"/mos65xx-disasm
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            strip -x "$staging"/mos65xx-asm "$staging"/mos65xx-disasm
-          fi
+          # The terms of the crates the binaries are built from.
+          python=$(command -v python3 || command -v python)
+          "$python" .github/scripts/third_party_licenses.py "${{ matrix.target }}" "$staging/THIRD-PARTY-LICENSES.txt"
 
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a "${staging}.zip" "$staging" > /dev/null
@@ -208,6 +230,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      # Signed build provenance for every archive.
+      id-token: write
+      attestations: write
     steps:
       - name: Download platform archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -234,10 +259,14 @@ jobs:
           echo "--- SHA256SUMS ---"
           cat SHA256SUMS
 
-      - name: Verify checksums
-        # Reads back what was just written, so a corrupted upload candidate
-        # fails here rather than being discovered by whoever downloads it.
-        run: cd dist && sha256sum -c SHA256SUMS
+      # A record outside the release of which commit and workflow built
+      # each archive. `SHA256SUMS` sits next to the archives and changes
+      # with them; an attestation does not. Check one with
+      # `gh attestation verify <archive> --repo Attackwave/mos65xx`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
 
       - name: Publish release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

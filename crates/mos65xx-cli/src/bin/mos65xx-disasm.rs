@@ -1,11 +1,12 @@
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Parser;
 use mos65xx_asm::decode_source;
-use mos65xx_cli::{is_dash, parse_address, parse_symbol_file, read_bounded, report, same_file};
+use mos65xx_cli::{
+    is_dash, parse_address, parse_symbol_file, read_bounded, report, same_file, write_output,
+};
 use mos65xx_core::Cpu;
 use mos65xx_disasm::disassembler::{Disassembler, address};
 
@@ -69,17 +70,20 @@ fn run(args: Args) -> Result<(), String> {
     })?;
     let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
     // Checked before any input is read: the output must not replace a file
-    // this run reads.
-    let output = args.output.as_deref().filter(|path| !is_dash(path));
-    if let Some(path) = output {
-        let inputs = std::iter::once(&args.input).chain(&args.symbols);
-        if let Some(clash) = inputs.filter(|p| !is_dash(p)).find(|p| same_file(p, path)) {
-            return Err(format!(
-                "the output '{}' would overwrite the input '{}'",
-                path.display(),
-                clash.display()
-            ));
-        }
+    // this run reads, stdin included when a file was redirected into it.
+    let inputs: Vec<&PathBuf> = std::iter::once(&args.input).chain(&args.symbols).collect();
+    if inputs.iter().filter(|p| is_dash(p)).count() > 1 {
+        return Err("stdin (`-`) can be read for one input only".to_string());
+    }
+    let output = args.output.as_deref().unwrap_or(Path::new("-"));
+    if !is_dash(output)
+        && let Some(clash) = inputs.iter().find(|p| same_file(p, output))
+    {
+        return Err(format!(
+            "the output '{}' would overwrite the input '{}'",
+            output.display(),
+            display(clash)
+        ));
     }
 
     let input = display(&args.input);
@@ -90,64 +94,51 @@ fn run(args: Args) -> Result<(), String> {
     let mut dis = Disassembler::new(data, start_addr, cpu).map_err(|e| format!("{input}: {e}"))?;
 
     for path in &args.symbols {
-        let name = path.display();
+        let name = display(path);
         let text = read_bounded(path, MAX_SYMBOL_FILE_BYTES)
             .and_then(decode_source)
             .map_err(|e| format!("{name}: {e}"))?;
-        let entries = parse_symbol_file(&text).map_err(|bad| {
-            format!(
-                "{name}:{}: expected 'address name' or 'name = address', got: {}",
-                bad.line, bad.text
-            )
-        })?;
-        for entry in entries {
+        // Applied as parsed: the entries are never held all at once.
+        for entry in parse_symbol_file(&text) {
+            let entry = entry.map_err(|bad| {
+                format!(
+                    "{name}:{}: expected 'address name' or 'name = address', got: {}",
+                    bad.line, bad.text
+                )
+            })?;
             dis.add_label(entry.addr, &entry.name)
                 .map_err(|e| format!("{name}:{}: {e}", entry.line))?;
         }
     }
 
-    // Opened only now, so that a run that fails above leaves an existing
-    // output file as it was.
-    let (shown, mut out): (String, Box<dyn Write>) = match output {
-        Some(path) => {
-            let shown = format!("'{}'", path.display());
-            let file = File::create(path).map_err(|e| format!("cannot write {shown}: {e}"))?;
-            (shown, Box::new(BufWriter::new(file)))
-        }
-        None => ("to stdout".to_string(), Box::new(std::io::stdout().lock())),
-    };
-    let written = (|| -> std::io::Result<()> {
-        if args.source {
-            return out.write_all(dis.source().as_bytes());
-        }
+    // The whole text is made before anything is written, and written so
+    // that a failure leaves an existing output file as it was.
+    let text = if args.source {
+        dis.source()
+    } else {
+        let mut out = String::new();
         let lines = dis.disassemble();
         // A name that falls on no line still appears in operands; say
         // where it points.
         for (addr, name) in dis.unplaced_labels(&lines) {
-            writeln!(out, "{name} = {}", address(addr))?;
+            let _ = writeln!(out, "{name} = {}", address(addr));
         }
         for line in &lines {
             if let Some(label) = &line.label {
-                writeln!(out, "{label}:")?;
+                let _ = writeln!(out, "{label}:");
             }
             // Four hex digits, or six in a bank other than zero.
             let at = &address(line.address)[1..];
             if args.raw {
                 let hex: String = line.raw_bytes.iter().map(|b| format!(" {b:02x}")).collect();
-                writeln!(out, "{at}:{hex}  {}", line.text)?;
+                let _ = writeln!(out, "{at}:{hex}  {}", line.text);
             } else {
-                writeln!(out, "{at}:  {}", line.text)?;
+                let _ = writeln!(out, "{at}:  {}", line.text);
             }
         }
-        Ok(())
-    })()
-    .and_then(|()| out.flush());
-    match written {
-        // The reader closed the pipe (`| head`, `| grep -q`): the listing
-        // was cut short on purpose, so it is not an error.
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        other => other.map_err(|e| format!("cannot write {shown}: {e}")),
-    }
+        out
+    };
+    write_output(output, text.as_bytes())
 }
 
 fn main() {

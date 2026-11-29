@@ -73,7 +73,12 @@ impl Stmt {
 }
 
 fn in_macro(name: &str) -> String {
-    format!(" (in macro `{name}`)")
+    // A macro name has no length limit of its own; the diagnostics it is
+    // appended to do.
+    format!(
+        " (in macro `{}`)",
+        mos65xx_core::errors::printable(name, 64)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +209,11 @@ struct Ctx<'a> {
     equ: HashMap<String, i64>,
     /// Lines of the files included so far, by including file and name as
     /// written, so that an include in a loop reads its file once.
-    includes: HashMap<(Arc<str>, String), Arc<[Line]>>,
+    includes: HashMap<PathBuf, Include>,
+    /// Where an include, by including file and name as written, was found:
+    /// the path to read and the path that identifies the file. Searching
+    /// costs system calls, which an include in a loop must not repeat.
+    found: HashMap<(Arc<str>, String), (PathBuf, PathBuf)>,
     diags: Vec<Diagnostic>,
     errors: usize,
     warnings: usize,
@@ -220,6 +229,8 @@ struct Ctx<'a> {
     expanding: Vec<String>,
     /// The last label that was not local: the scope of local labels.
     scope: String,
+    /// The files read by `.include`, each once, as their canonical paths.
+    read: Vec<PathBuf>,
 }
 
 impl Ctx<'_> {
@@ -355,6 +366,7 @@ pub(crate) fn preprocess(
     include_paths: &[PathBuf],
     file_access: bool,
     diags: &mut Vec<Diagnostic>,
+    read: &mut Vec<PathBuf>,
 ) -> Result<(Vec<Stmt>, HashMap<String, i64>), ()> {
     let mut ctx = Ctx {
         include_paths,
@@ -362,6 +374,7 @@ pub(crate) fn preprocess(
         macros: HashMap::new(),
         equ: HashMap::new(),
         includes: HashMap::new(),
+        found: HashMap::new(),
         diags: Vec::new(),
         errors: 0,
         warnings: 0,
@@ -373,6 +386,7 @@ pub(crate) fn preprocess(
         include_depth: 0,
         expanding: Vec::new(),
         scope: String::new(),
+        read: Vec::new(),
     };
 
     let lines = lines_of(source, &Arc::from(main_name));
@@ -386,6 +400,7 @@ pub(crate) fn preprocess(
     if ctx.errors > 0 {
         return Err(());
     }
+    read.append(&mut ctx.read);
     Ok((stmts, ctx.equ))
 }
 
@@ -621,15 +636,26 @@ fn handle_macro_def(lines: &[Line], i: usize, ctx: &mut Ctx) -> usize {
     let name = name.to_ascii_lowercase();
     let params = params.trim();
     let names = split_args(params.strip_prefix(',').unwrap_or(params));
-    let params: HashMap<String, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(position, name)| (name.to_string(), position))
-        .collect();
-    let distinct = params.len() == names.len();
-    if !is_ident(&name) || !names.iter().all(|p| is_ident(p)) || !distinct {
+    // Checked one by one before anything is allocated for them: a line of
+    // nothing but commas is millions of empty names.
+    let mut params: HashMap<String, usize> = HashMap::new();
+    let mut valid = is_ident(&name);
+    for (position, param) in names.iter().enumerate() {
+        if !valid {
+            break;
+        }
+        // A parameter named like a register would replace the register
+        // in the body: `asl a` would become `asl $10`.
+        let register = ["x", "y", "s"]
+            .iter()
+            .any(|r| param.eq_ignore_ascii_case(r));
+        valid = is_symbol_name(param)
+            && !register
+            && params.insert(param.to_string(), position).is_none();
+    }
+    if !valid {
         ctx.error(
-            ".macro needs a name and distinct identifiers as parameters",
+            ".macro needs a name and distinct symbol names as parameters (not `a`, `x`, `y`, `s` or `equ`)",
             line,
         );
         return end + 1;
@@ -697,13 +723,28 @@ fn handle_include(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
         );
         return;
     }
-    let key = (Arc::clone(&line.file), name.to_string());
-    let lines = match ctx.includes.get(&key) {
-        Some(lines) => Arc::clone(lines),
-        None => match load_include(name, &line.file, ctx.include_paths, ctx.bytes_left()) {
-            Ok(lines) => {
-                ctx.includes.insert(key, Arc::clone(&lines));
-                lines
+    let spelled = (Arc::clone(&line.file), name.to_string());
+    let found = match ctx.found.get(&spelled) {
+        Some(found) => Some(found.clone()),
+        None => find_include(name, &line.file, ctx.include_paths),
+    };
+    let Some((path, key)) = found else {
+        ctx.error(
+            format!("include file not found as a regular file: `{name}`"),
+            line,
+        );
+        return;
+    };
+    ctx.found.insert(spelled, (path.clone(), key.clone()));
+    // The cache is keyed by the file, not by how it was spelled, so that
+    // `x.inc`, `./x.inc` and `././x.inc` read it once.
+    let include = match ctx.includes.get(&key) {
+        Some(include) => include.clone(),
+        None => match load_include(&path, ctx.bytes_left()) {
+            Ok(include) => {
+                ctx.read.push(key.clone());
+                ctx.includes.insert(key, include.clone());
+                include
             }
             Err(e) => {
                 ctx.error(e, line);
@@ -711,22 +752,27 @@ fn handle_include(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
             }
         },
     };
-    let bytes: usize = lines.iter().map(|l| l.text.len()).sum();
-    if ctx.spend(lines.len().max(1), bytes, line) {
+    // Every include costs the file as it is, comments and blank lines
+    // included: they are text the run had to read.
+    if ctx.spend(include.raw_lines.max(1), include.raw_bytes, line) {
         ctx.include_depth += 1;
-        nested(&lines, line, ctx, stmts);
+        nested(&include.lines, line, ctx, stmts);
         ctx.include_depth -= 1;
     }
 }
 
-/// Find and read an include file: next to the including file, then as
-/// given, then in each `-I` directory. Only regular files qualify.
-fn load_include(
-    name: &str,
-    from: &str,
-    include_paths: &[PathBuf],
-    limit: usize,
-) -> Result<Arc<[Line]>, String> {
+/// An included file: its lines, and the lines and bytes it has as read.
+#[derive(Clone)]
+struct Include {
+    lines: Arc<[Line]>,
+    raw_lines: usize,
+    raw_bytes: usize,
+}
+
+/// Find an include file: next to the including file, then as given, then
+/// in each `-I` directory. Only regular files qualify. Returns the path to
+/// read and the path that identifies the file.
+fn find_include(name: &str, from: &str, include_paths: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
     let dir = Path::new(from)
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
@@ -735,12 +781,21 @@ fn load_include(
         .into_iter()
         .chain(std::iter::once(PathBuf::from(name)))
         .chain(include_paths.iter().map(|p| p.join(name)))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| format!("include file not found: `{name}`"))?;
-    let text = read_text(&path, limit)
+        .find(|candidate| candidate.is_file())?;
+    let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    Some((path, key))
+}
+
+/// Read an include file of at most `limit` bytes.
+fn load_include(path: &Path, limit: usize) -> Result<Include, String> {
+    let text = read_text(path, limit)
         .map_err(|e| format!("cannot read include `{}`: {e}", path.display()))?;
     let file: Arc<str> = Arc::from(path.to_string_lossy().as_ref());
-    Ok(lines_of(&text, &file).into())
+    Ok(Include {
+        lines: lines_of(&text, &file).into(),
+        raw_lines: text.lines().count(),
+        raw_bytes: text.len(),
+    })
 }
 
 /// Read a text file of at most `limit` bytes.
@@ -1062,7 +1117,7 @@ mod tests {
 
     fn run(src: &str) -> Result<Parsed, Vec<String>> {
         let mut diags = vec![];
-        preprocess(src, "test.s", &[], false, &mut diags).map_err(|()| {
+        preprocess(src, "test.s", &[], false, &mut diags, &mut Vec::new()).map_err(|()| {
             assert!(!diags.is_empty(), "failure without a diagnostic");
             diags.into_iter().map(|d| d.message).collect()
         })
@@ -1410,10 +1465,26 @@ main:
         assert!(error(".macro m\nnop\n").contains("without a matching .endmacro"));
         assert!(error(".macro\n.endmacro\n").contains("needs a name"));
         assert!(error(".macro m p, p\n.endmacro\n").contains("distinct"));
-        assert!(error(".macro m 1\n.endmacro\n").contains("identifiers"));
+        assert!(error(".macro m 1\n.endmacro\n").contains("symbol names"));
+        // A parameter named like a register would replace it in the body.
+        for register in ["a", "A", "x", "y", "S", "equ"] {
+            let e = error(&format!(".macro m {register}\n.endmacro\n"));
+            assert!(e.contains("not `a`, `x`"), "{register}: {e}");
+        }
+        // Millions of empty names are refused before they are stored.
+        let commas = format!(".macro m {}\n.endmacro\n", ",".repeat(1 << 20));
+        assert!(error(&commas).contains("symbol names"));
         assert!(error("l: .macro m\n.endmacro\n").contains("cannot carry a label"));
         assert!(error(".macro m\n.endmacro junk\n").contains("unexpected text"));
         assert!(error(".macro m\n.endmacro\n.macro m\n.endmacro\n").contains("already defined"));
+        // A macro name of any length leaves the diagnostics short.
+        let long = "m".repeat(1 << 20);
+        let all = run(&format!(".macro {long}\n.bogus\n.endmacro\n{long}\n")).unwrap_err();
+        assert!(
+            all[0].len() < 1000 && all[0].contains("(in macro `mmm"),
+            "{}",
+            all[0].len()
+        );
         // Errors inside an expansion name the macro.
         let e = error(".macro m\n.bogus\n.endmacro\nm\n");
         assert!(
@@ -1483,7 +1554,7 @@ main:
 
         let mut diags = vec![];
         let src = ".rept 5000\n.warn \"w\"\n.endr\nnop\n";
-        preprocess(src, "t.s", &[], false, &mut diags).unwrap();
+        preprocess(src, "t.s", &[], false, &mut diags, &mut Vec::new()).unwrap();
         assert_eq!(diags.len(), MAX_WARNINGS);
         assert!(
             diags[MAX_WARNINGS - 1]

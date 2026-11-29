@@ -10,7 +10,9 @@ name: Fuzz campaign
 
 on:
   schedule:
-    - cron: '17 3 * * 1'
+    # Twice a week: a cache unused for seven days is evicted, and with it
+    # the corpus.
+    - cron: '17 3 * * 1,4'
   workflow_dispatch:
     inputs:
       minutes:
@@ -42,22 +44,25 @@ jobs:
           key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('fuzz/Cargo.lock') }}
 
       # The corpus grows with every run; a fresh run restores the newest
-      # one and saves its own under a new key.
+      # one and saves its own under a new key, also when it found a crash.
       - name: Restore fuzz corpus
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Fuzz every target
         env:
           ASAN_OPTIONS: symbolize=0
           MINUTES: ${{ github.event.inputs.minutes || '10' }}
         run: |
+          case "$MINUTES" in
+            ''|*[!0-9]*) echo "minutes must be a number: $MINUTES" >&2; exit 1 ;;
+          esac
           status=0
           for target in $(cargo fuzz list); do
             echo "::group::$target"
@@ -68,6 +73,13 @@ jobs:
             echo "::endgroup::"
           done
           exit $status
+
+      - name: Save fuzz corpus
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
 
       - name: Attach crashing inputs
         if: failure()

@@ -21,11 +21,18 @@ cargo build --release
 
 The minimum supported Rust version is 1.88.
 
+Prebuilt binaries for Linux (x86_64, arm64, static), Windows (x86_64) and macOS (arm64, x86_64) are attached to every [release](https://github.com/Attackwave/mos65xx/releases), with a `SHA256SUMS` file and signed build provenance:
+
+```sh
+sha256sum -c SHA256SUMS
+gh attestation verify mos65xx-0.3.0-linux-x86_64.tar.gz --repo Attackwave/mos65xx
+```
+
 ## CPU Targets
 
 | Level | Names accepted by `--cpu` and `.setcpu` | Opcodes |
 |-------|------------------------------------------|---------|
-| 6502 | `6502`, `6507`, `6510`, `8502` | 151 documented |
+| 6502 | `6502`, `mos6502`, `6507`, `6510`, `8502` | 151 documented |
 | 65C02 | `65c02`, `w65c02`, `65sc02` | 212 |
 | 6502X | `6502x` | 256 (documented and undocumented) |
 | 65C816 | `65816`, `65c816`, `w65c816` | 256 |
@@ -59,13 +66,18 @@ mos65xx-asm -o - - < hello.s        # binary image on stdout
 | `-c, --cpu NAME` | CPU level (default `6502`); a `.setcpu` directive in the source overrides it |
 | `-I, --include DIR` | Add an `.include` search path, repeatable |
 | `--sym FILE` | Write the symbol table to FILE |
-| `--Werror` | Treat warnings as errors; no output is written |
+| `--Werror` | Treat warnings as errors; no output is written. The only warnings come from `.warn` |
+| `--no-file-access` | Refuse `.include` and `.incbin`, for assembling a source from an untrusted origin |
 
-The assembler refuses to write its output or its symbol table over the source file. That matters most for the default output name: a source called `game.bin` would otherwise be replaced by its own image.
+The assembler refuses to write its output or its symbol table over the source file, over a file the source reads with `.include` or `.incbin`, or over a file redirected into stdin. That matters most for the default output name: a source called `game.bin` would otherwise be replaced by its own image. Any other existing file is replaced without asking. Both files are written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was.
+
+`.include` and `.incbin` read any regular file the process can read, and an included file's lines can appear in diagnostics. Use `--no-file-access` for a source you do not trust.
+
+A wrong option or argument is a usage error with exit code 2. A closed pipe on stdout (`-o - | head`) ends the run quietly with exit code 0.
 
 ### Output
 
-The binary image runs from the lowest to the highest address the program writes to. Gaps in between are filled with `$FF`. The load address is not stored in the file. The S-Record and Intel HEX formats carry addresses and contain only the bytes written.
+The binary image runs from the lowest to the highest address the program writes to. Gaps in between are filled with `$FF`. The load address is not stored in the file. The S-Record and Intel HEX formats carry addresses and contain only the bytes written. The start address in the S-Record termination record is the lowest address written.
 
 Writing to an address twice is an error, and so is anything beyond `$FFFF`, or beyond the end of the bank on the 65C816. A source that emits no bytes at all is an error too.
 
@@ -75,13 +87,13 @@ The summary line counts the bytes of the program, not of the file: `Assembled N 
 
 ### Diagnostics
 
-Diagnostics go to stderr, one per line, as `file:line: error: message`. A diagnostic raised while a macro is being expanded carries the line of the call and ends in ``(in macro `name`)``. After the diagnostics comes a summary, and the exit code is 1:
+Diagnostics go to stderr, one per line, as `file:line: error: message`. A message quotes at most 400 characters, and control characters in it are escaped, so source text cannot reach the terminal unchanged. A diagnostic raised while a macro is being expanded carries the line of the call and ends in ``(in macro `name`)``. After the diagnostics comes a summary, and the exit code is 1:
 
 ```
 error: hello.s: 2 error(s), 1 warning(s), no output written
 ```
 
-Reporting stops after 100 errors, and after 100 warnings further warnings are dropped. On success the exit code is 0.
+Reporting stops at the 100th error with a notice that counts as the 101st, and the 100th warning is replaced by a notice that further warnings are dropped. On success the exit code is 0.
 
 ### Syntax
 
@@ -119,7 +131,7 @@ A prefix in front of the expression forces the size instead: `z:` the zero-page 
 
 ### Branches
 
-A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach an address at the other end. On the 65C816 it wraps within its bank, and `brl` and `per` reach the whole bank.
+A branch reaches 127 bytes forward and 128 back from the instruction that follows it. The program counter wraps at 64K, so a branch near either end of the address space can reach an address at the other end. On the 65C816 `brl` and `per` reach the whole bank. There a branch target has to be an address of the branch's own bank: write a wrapping target as that address (`bra $01ffff` from `$010000`), not as `*` arithmetic past the bank end, which yields an address of the next bank and is an error.
 
 ### Directives
 
@@ -145,7 +157,7 @@ A branch reaches 127 bytes forward and 128 back from the instruction that follow
 | `.rept expr` … `.endr` | Repeat the block |
 | `.warn "MSG"`, `.error "MSG"` | Emit a diagnostic |
 
-A label may stand in front of any statement, including `.if`, `.rept` and `.include`. The lines that only structure a block (`.else`, `.endif`, `.endr`, `.macro`, `.endmacro`) take neither a label nor trailing text, and `.elseif` takes no label.
+A label may stand in front of any statement, including `.if`, `.rept` and `.include`. The lines that only structure a block (`.else`, `.endif`, `.endr`, `.endmacro`) take neither a label nor trailing text, and `.macro` and `.elseif` take no label.
 
 Data values are unsigned and must fit their size: `.byte` takes 0 to 255. Strings are for `.byte` only.
 
@@ -167,7 +179,7 @@ Of the branches of a conditional, the first whose condition holds is assembled, 
         lda #$12
 ```
 
-`rep`, `sep`, `cop` and `wdm` always take one byte.
+`rep`, `sep`, `cop` and `wdm` always take one byte. `cop` and `wdm` accept their operand with or without `#`.
 
 **Banks.** An address has 24 bits, of which the top eight are the bank. The location counter carries the bank, which only `.org` (or `--origin`) sets. It cannot pass the end of its bank. All bytes of a program lie in one bank, so an image never exceeds 64K. A label has its full 24-bit address as its value.
 
@@ -186,7 +198,11 @@ A label in a bank above zero does not fit a 16-bit value: `.word label` and `ldx
 
 `<`, `>` and `^` are operators on a value, here as on the other levels: `lda >$123456` loads from the zero-page address `$34`. They do not select the size of an operand; the prefixes do.
 
-**Other forms.** `jml` is `jmp` with a long target, and `jmp` assembles it as well when the target is in another bank or in brackets. `mvn` and `mvp` take the source bank first and the destination bank second, each as a byte value with or without `#`; the destination is the first operand byte in the encoding. `brk` is one byte, as on the other levels.
+**Other forms.** `jml` is `jmp` with a long target, and `jmp` assembles it as well when the target is in another bank or in brackets. `jml ($1234)` is another spelling of `jml [$1234]`.
+
+`mvn` and `mvp` take the source first and the destination second; the destination is the first operand byte in the encoding. Each operand is a bank byte written with `#` (`mvn #$7e,#$7f`), or an address whose bank is meant (`mvn src,dst` with labels in banks above zero). An operand without `#` and without a bank byte, such as `$7e`, is an error: it would be an address in bank zero, which is rarely what `mvn $7e,$7f` means. Other assemblers read the form without `#` as an address too.
+
+**Compared with ca65.** Text that both accept assembles to the same bytes, with one rule apart: a 24-bit address in the bank of the instruction takes the absolute form here and the long form in ca65 (`lda $018123` at `$018000` is `ad 23 81` here, `af 23 81 01` there). Write `f:` or `a:` where it matters for both.
 
 ### Local labels
 
@@ -223,7 +239,9 @@ SCREEN = $0400
 .endif
 ```
 
-`.include` looks for the file next to the including file, then relative to the working directory, then in each `-I` directory. `.incbin` looks next to the main source file, then relative to the working directory. Both read regular files only. A block cannot start in one file and end in another.
+`.include` looks for the file next to the including file, then relative to the working directory, then in each `-I` directory. Lines a macro produces count as lines of the file that called it, so an `.include` in a macro body is looked up from there. `.incbin` looks next to the main source file, then relative to the working directory. Both read regular files only, and each file once, however often or under how many spellings it is named. A block cannot start in one file and end in another.
+
+A macro called like a mnemonic replaces it: after `.macro nop`, every `nop` calls the macro.
 
 ### Macros
 
@@ -242,7 +260,7 @@ Everything else (operands, data values, `.org`, `.ds`) can use labels. `.org` an
 These hold whatever the source contains:
 
 - The location counter cannot pass `$10000`, or the end of its bank on the 65C816, and a program cannot emit more than 64K bytes.
-- A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes, and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line, and each use of a local label counts the length of its scope's name.
+- A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes (comments and blank lines too, every time it is included), and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line, and each use of a local label counts the length of its scope's name.
 - Conditionals, repeats, macro calls and includes nest at most 64 deep in total; macro calls at most 32 and includes at most 16 among them.
 - Parentheses and unary operators in an expression nest at most 64 deep.
 - The source file itself, and each file read by `.include`, is read up to the 32 MiB budget and no further; `.incbin` reads at most 64K.
@@ -251,7 +269,7 @@ Within these limits the assembler needs less than a gigabyte of memory and a few
 
 ### Not supported
 
-- The character literals `';'` and `','`, which the comment and argument splitting take for a comment and a separator, and `'"'` in a line that also has a comment or a string. Use the numeric code.
+- Character literals of the characters that split a line: `';'` and `','`, `'('` and `')'` where they unbalance the parentheses of an argument list, and `'"'`. Use the numeric code.
 - Escapes in strings, and strings containing `"`.
 - Anonymous labels (`:`, `:+`, `:-`) and comparison operators.
 - On the 65C816: following `rep`/`sep` automatically, a declared data bank or direct page, and programs that span more than one bank.
@@ -272,11 +290,11 @@ mos65xx-disasm --cpu 65c02 -a '$c000' --source program.bin > program.s
 mos65xx-asm -c 65c02 program.s -o again.bin   # identical to program.bin
 ```
 
-The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`, the end of its bank on the 65C816. No more than 64K is ever read.
+The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`, the end of its bank on the 65C816. No more than 64K (and one byte to tell that the input is larger) is ever read. Addresses take `$hex`, `0xhex`, `%binary` or decimal.
 
 Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
-`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. An output that names the image or a symbol file the run reads is refused, and the file is created only when the run has succeeded.
+`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. An output that names the image or a symbol file the run reads is refused, a file redirected into stdin included. The output is written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was. Stdin (`-`) can stand for one input only.
 
 ### Options
 
@@ -296,7 +314,7 @@ Branch targets that fall on a decoded line get a generated label (`L0034`). A br
 
 ### The 65C816
 
-An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses are printed with it. A ROM larger than 64K has to be cut into its banks first.
+An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses in a bank above zero are printed with it, six digits; in bank zero they have four. A ROM larger than 64K has to be cut into its banks first.
 
 The length of an immediate operand depends on register widths that only the running program knows. The disassembler assumes 8-bit registers at the first byte and follows every `rep` and `sep` in the order of the image, not in the order of execution. Where code is entered with other widths than the lines above it left, the instructions there are decoded wrongly until the decoding falls back into step. The listing shows this as implausible instructions; nothing marks it. In `--source` mode the assumed widths are written out as `.a8`/`.a16`/`.i8`/`.i16` wherever they change, so the source still assembles back to the image.
 
@@ -311,7 +329,7 @@ An operand whose value alone would make the assembler pick another size carries 
 
 ### Symbol File Format
 
-One entry per line, either `address name` or `name = address`. Addresses accept `$hex`, `0xhex`, or decimal, up to `$FFFF`, or up to `$FFFFFF` on the 65C816. Blank lines and lines starting with `#` or `;` are ignored.
+One entry per line, either `address name` or `name = address`. Addresses accept `$hex`, `0xhex`, `%binary` or decimal, up to `$FFFF`, or up to `$FFFFFF` on the 65C816. Blank lines and lines starting with `#` or `;` are ignored. A symbol file holds at most 16 MiB; `-` reads it from stdin, if the image comes from a file.
 
 ```
 $1000 main
@@ -323,7 +341,7 @@ A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`) 
 
 A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`, and `BRL` and `PER` on the 65C816). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
 
-`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is an address of the CPU level the source ends at. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
+`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is an address of the CPU level the source ends at. Equates with other values, local labels and names longer than 128 characters are written as comments, and after 65,536 lines the rest are counted in a closing comment, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
 
 ## Library Usage
 

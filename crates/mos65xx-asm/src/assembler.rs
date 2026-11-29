@@ -85,6 +85,9 @@ pub struct Assembled {
     pub byte_count: usize,
     /// The CPU level in effect at the end of the source.
     pub cpu: Cpu,
+    /// The files `.include` and `.incbin` read, each once. A front end
+    /// can refuse to write its output over one of them.
+    pub files_read: Vec<PathBuf>,
 }
 
 /// A two-pass assembler for the 65xx family.
@@ -143,14 +146,20 @@ impl Assembler {
         self.result = Assembled::default();
         let diags = &mut self.diags;
 
+        let mut files_read = Vec::new();
         let (stmts, equ) = preprocess(
             source,
             main_name,
             &self.include_paths,
             self.file_access,
             diags,
+            &mut files_read,
         )
         .map_err(|()| AssemblyFailed)?;
+        // Binary files by their name as written: a `.incbin` in a repeat
+        // reads its file once, so an empty file cannot cost a million
+        // reads.
+        let mut binaries: HashMap<&str, Result<Vec<u8>, String>> = HashMap::new();
 
         // Equates are defined at parse time; labels settle in pass 1.
         let mut symbols: HashMap<String, i64> = equ;
@@ -257,15 +266,21 @@ impl Assembler {
                     }
                 },
                 StmtKind::IncBin(path) => {
-                    let p = resolve_bin_path(path, &self.source_root);
-                    match read_bounded(&p, self.file_access) {
+                    let read = binaries.entry(path.as_str()).or_insert_with(|| {
+                        let p = resolve_bin_path(path, &self.source_root);
+                        let bytes = read_bounded(&p, self.file_access)
+                            .map_err(|e| format!(".incbin `{}`: {e}", p.display()))?;
+                        files_read.push(std::fs::canonicalize(&p).unwrap_or(p));
+                        Ok(bytes)
+                    });
+                    match read {
                         Ok(bytes) => {
                             let n = bytes.len() as i64;
-                            items.push(Item::IncBin(s, bytes));
+                            items.push(Item::IncBin(s, bytes.clone()));
                             n
                         }
                         Err(e) => {
-                            fail(format!(".incbin `{}`: {e}", p.display()));
+                            fail(e.clone());
                             0
                         }
                     }
@@ -389,6 +404,7 @@ impl Assembler {
             final_pc,
             instruction_count,
             cpu,
+            files_read,
         };
         Ok(())
     }

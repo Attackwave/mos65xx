@@ -15,6 +15,8 @@ rust-version = "1.88"
 authors = ["Attackwave"]
 license = "MIT"
 repository = "https://github.com/Attackwave/mos65xx"
+# Not published to a registry: the crates are released as binaries only.
+publish = false
 
 [workspace.dependencies]
 mos65xx-core = { path = "crates/mos65xx-core" }
@@ -25,3 +27,6 @@ clap = { version = "4.5", features = ["derive"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# The released binaries are the ones the release smoke test runs: they are
+# stripped by the build, not by a later step.
+strip = "symbols"
