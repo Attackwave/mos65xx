@@ -2,9 +2,9 @@
 //! lists.
 //!
 //! A line is `[label:] [mnemonic [operand [, operand]]] [; comment]`.
-//! A label is an identifier followed by `:`. Comments start at `;` and run
-//! to the end of the line; a `;` inside a double-quoted string does not
-//! start a comment.
+//! A label is an identifier followed by `:`, or `@` and an identifier for
+//! a local label. Comments start at `;` and run to the end of the line; a
+//! `;` inside a double-quoted string does not start a comment.
 
 /// Whether `s` is a symbol name: a letter or `_`, then letters, digits,
 /// `_` or `.`.
@@ -12,6 +12,11 @@ pub fn is_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+/// Whether `s` is the name of a local label: `@` and an identifier.
+pub fn is_local_name(s: &str) -> bool {
+    s.strip_prefix('@').is_some_and(is_ident)
 }
 
 /// Strip a trailing `;` comment, honoring double-quoted strings.
@@ -29,12 +34,14 @@ pub fn strip_comment(line: &str) -> &str {
 
 /// Split a comment-free line into `(label, rest)`.
 ///
-/// The label is the identifier before the first `:`; a line whose text up
-/// to the first `:` is not an identifier carries no label.
+/// The label is the identifier or local name before the first `:`; a line
+/// whose text up to the first `:` is neither carries no label.
 pub fn split_label(line: &str) -> (Option<&str>, &str) {
     let line = line.trim_start();
     match line.split_once(':') {
-        Some((name, rest)) if is_ident(name) => (Some(name), rest.trim_start()),
+        Some((name, rest)) if is_ident(name) || is_local_name(name) => {
+            (Some(name), rest.trim_start())
+        }
         _ => (None, line),
     }
 }
@@ -93,6 +100,10 @@ mod tests {
         assert_eq!(split_label("  loop: nop"), (Some("loop"), "nop"));
         assert_eq!(split_label("  lda $12"), (None, "lda $12"));
         assert_eq!(split_label("a.b_9:"), (Some("a.b_9"), ""));
+        assert_eq!(split_label("@loop: dex"), (Some("@loop"), "dex"));
+        for no_label in ["@:", "@@x:", "@1:", "main@loop:", "x@:"] {
+            assert_eq!(split_label(no_label), (None, no_label));
+        }
         assert_eq!(split_label(":nop"), (None, ":nop"));
         assert_eq!(split_label("9lives: nop"), (None, "9lives: nop"));
         // A quoted colon is not a label.

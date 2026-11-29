@@ -65,7 +65,8 @@ pub struct Run {
 pub struct Assembled {
     /// Emitted byte spans in source order; the output writers sort by `pc`.
     pub runs: Vec<Run>,
-    /// Labels plus equates.
+    /// Labels plus equates. A local label `@name` is entered together
+    /// with the label it belongs to, as `scope@name`.
     pub symbols: HashMap<String, i64>,
     /// Location counter after the last statement.
     pub final_pc: u32,
@@ -483,6 +484,46 @@ mod tests {
         // ...while a backward one gets the short form.
         let (_, r) = assemble(Cpu::M6502, "L: .byte $00\n    lda L\n");
         assert_eq!(image(&r), vec![0x00, 0xA5, 0x00]);
+    }
+
+    #[test]
+    fn byte_operators_and_local_labels() {
+        let src = "\
+        .org $c000
+first:  ldx #3
+@loop:  dex
+        bne @loop
+        lda #<table
+        ldy #>table
+        jmp @done
+@done:  rts
+second: ldx #3
+@loop:  dex
+        bne @loop
+        beq first@loop
+table:  .byte <second@loop, >second@loop, <table, >*
+        .word second@loop
+";
+        let (_, r) = assemble(Cpu::M6502, src);
+        assert_eq!(
+            image(&r),
+            [
+                0xA2, 0x03, 0xCA, 0xD0, 0xFD, 0xA9, 0x14, 0xA0, 0xC0, 0x4C, 0x0C, 0xC0, 0x60, 0xA2,
+                0x03, 0xCA, 0xD0, 0xFD, 0xF0, 0xEE, 0x0F, 0xC0, 0x14, 0xC0, 0x0F, 0xC0,
+            ]
+        );
+        assert_eq!(r.symbols["first@loop"], 0xC002);
+        assert_eq!(r.symbols["first@done"], 0xC00C);
+        assert_eq!(r.symbols["second@loop"], 0xC00F);
+        assert_eq!(r.symbols.len(), 6);
+
+        let e = errors_of("a1:\n@x: nop\n@x: nop\n");
+        assert!(e[0].contains("symbol `a1@x` is already defined"), "{e:?}");
+        let e = errors_of("a1:\n@x: nop\nb1:\n bne @x\n");
+        assert!(e[0].contains("undefined symbol `b1@x`"), "{e:?}");
+        // The high byte of a forward reference is known to fit a byte only
+        // in pass 2; the immediate form takes it either way.
+        assert!(errors_of("lda #later\n.org $1234\nlater:\n")[0].contains("out of range"));
     }
 
     #[test]

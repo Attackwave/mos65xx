@@ -181,6 +181,14 @@ fn run(args: Args) -> Result<(), String> {
             .map_err(|e| format!("intel-hex output: {e}"))?
             .into_bytes(),
     };
+    // The image is written last: a run that cannot write its symbol table
+    // does not touch the image, so a new image always has its table. The
+    // reverse does not hold; a table whose image could not be written
+    // stays.
+    if let Some(sym_path) = &args.sym {
+        fs::write(sym_path, symbol_table(&assembled.symbols, &input_name))
+            .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;
+    }
     write_output(&output_path, &output_data)?;
 
     let shown = if is_dash(&output_path) {
@@ -192,10 +200,7 @@ fn run(args: Args) -> Result<(), String> {
         "Assembled {} instructions, {} bytes -> {shown}",
         assembled.instruction_count, assembled.byte_count
     ));
-
     if let Some(sym_path) = &args.sym {
-        fs::write(sym_path, symbol_table(&assembled.symbols, &input_name))
-            .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;
         report(format_args!(
             "Symbol table written -> {}",
             sym_path.display()

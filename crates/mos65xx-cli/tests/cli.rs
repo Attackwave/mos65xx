@@ -150,6 +150,14 @@ fn the_source_is_never_overwritten() {
     s.file("prog.s", source);
     let out = s.run(ASM, &["prog.s", "-o", "out.bin", "--sym", "./out.bin"]);
     fails_with(&out, "are the same file");
+    // A second name for the same file is still the source.
+    #[cfg(unix)]
+    {
+        fs::hard_link(s.0.join("prog.s"), s.0.join("alias.bin")).unwrap();
+        let out = s.run(ASM, &["prog.s", "-o", "alias.bin"]);
+        fails_with(&out, "overwrite the source");
+        assert_eq!(s.read("prog.s"), source.as_bytes());
+    }
     fails_with(&s.run(ASM, &["prog.s", "--sym", "-"]), "not `-`");
     assert!(!s.exists("-"));
 }
@@ -173,6 +181,85 @@ fn stdin_and_stdout() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         "c000: a2 00  ldx #$00\n"
+    );
+}
+
+#[test]
+fn the_disassembler_writes_to_a_file() {
+    let s = Scratch::new("output");
+    s.file("prog.bin", IMAGE);
+    let listing = "c000:  ldx #$00\nLc002:\nc002:  dex\nc003:  bne Lc002\nc005:  rts\n";
+
+    let out = s.run(DISASM, &["-a", "$c000", "prog.bin", "-o", "prog.lst"]);
+    ok(&out);
+    assert!(out.stdout.is_empty());
+    assert_eq!(s.read("prog.lst"), listing.as_bytes());
+    let out = s.run(DISASM, &["-a", "$c000", "prog.bin", "-o", "-"]);
+    assert_eq!(out.stdout, listing.as_bytes());
+
+    // Source written this way assembles back to the image.
+    let args = ["-a", "$c000", "--source", "prog.bin", "--output", "again.s"];
+    ok(&s.run(DISASM, &args));
+    ok(&s.run(ASM, &["again.s"]));
+    assert_eq!(s.read("again.bin"), IMAGE);
+
+    // Nothing the run reads is replaced, and a run that fails leaves an
+    // existing output file alone.
+    s.file("names.sym", "$c000 start\n");
+    for args in [
+        vec!["prog.bin", "-o", "./prog.bin"],
+        vec!["prog.bin", "--symbols", "names.sym", "-o", "names.sym"],
+    ] {
+        fails_with(&s.run(DISASM, &args), "would overwrite the input");
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(s.0.join("prog.bin"), s.0.join("alias.lst")).unwrap();
+        let out = s.run(DISASM, &["prog.bin", "-o", "alias.lst"]);
+        fails_with(&out, "would overwrite the input");
+    }
+    assert_eq!(s.read("prog.bin"), IMAGE);
+    assert_eq!(s.read("names.sym"), b"$c000 start\n");
+    let out = s.run(DISASM, &["-c", "z80", "prog.bin", "-o", "prog.lst"]);
+    fails_with(&out, "unknown CPU");
+    assert_eq!(s.read("prog.lst"), listing.as_bytes());
+    let out = s.run(DISASM, &["prog.bin", "-o", "missing/prog.lst"]);
+    fails_with(&out, "cannot write 'missing/prog.lst'");
+}
+
+#[test]
+fn a_failed_symbol_table_leaves_no_image() {
+    let s = Scratch::new("symfail");
+    s.file("prog.s", PROGRAM);
+    let out = s.run(ASM, &["prog.s", "--sym", "missing/prog.sym"]);
+    fails_with(&out, "cannot write symbol table");
+    assert!(!s.exists("prog.bin"));
+}
+
+#[test]
+fn local_labels_stay_out_of_the_symbol_file() {
+    let s = Scratch::new("locals");
+    s.file(
+        "prog.s",
+        ".org $c000\nstart:\n    ldx #>start\n@loop:\n    dex\n    bne @loop\n    rts\n",
+    );
+    ok(&s.run(ASM, &["prog.s", "--sym", "prog.sym"]));
+    assert_eq!(s.read("prog.bin"), [0xA2, 0xC0, 0xCA, 0xD0, 0xFD, 0x60]);
+    let sym = String::from_utf8(s.read("prog.sym")).unwrap();
+    assert!(
+        sym.contains("; start@loop         = $c002 (local)\n"),
+        "{sym}"
+    );
+    // The file is still one the disassembler accepts.
+    let out = s.run(
+        DISASM,
+        &["-a", "$c000", "--symbols", "prog.sym", "prog.bin"],
+    );
+    ok(&out);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with("start:\n")
     );
 }
 
