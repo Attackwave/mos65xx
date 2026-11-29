@@ -7,7 +7,7 @@ A two-pass assembler and a linear disassembler for the 65xx family of processors
 - **CPU levels**: the NMOS `6502` (also 6507, 6510, 8502), the CMOS `65C02` (WDC set, which covers the 65SC02), `6502X`, the NMOS 6502 with its undocumented opcodes, and the 16-bit `65C816` with its 24-bit addresses.
 - **Two-pass assembler**: pass 1 settles labels and plans every instruction, pass 2 encodes and range-checks every operand. An instruction's length is known when it is laid out, so no fixups are needed.
 - **Preprocessor**: includes, conditional assembly, macros with parameters, repeat blocks, equates.
-- **Output formats**: flat binary, Motorola S-Record (`S0`/`S1`/`S9`), Intel HEX.
+- **Output formats**: flat binary, Motorola S-Record (`S0`/`S1`/`S9`, and `S2`/`S8` in a bank above zero), Intel HEX.
 - **Round trip**: `mos65xx-disasm --source` followed by `mos65xx-asm` with the same CPU reproduces the input image exactly.
 - **Untrusted input**: neither a source file nor an image can make the tools panic, hang, or use memory without bound.
 - **No dependencies** in the three library crates; the command-line tools add `clap`.
@@ -169,7 +169,7 @@ Of the branches of a conditional, the first whose condition holds is assembled, 
 
 `rep`, `sep`, `cop` and `wdm` always take one byte.
 
-**Banks.** An address has 24 bits, of which the top eight are the bank. The location counter carries the bank, which only `.org` (or `--origin`) sets; within its bank it runs and wraps as on the other levels. All bytes of a program lie in one bank, so an image never exceeds 64K. A label has its full 24-bit address as its value.
+**Banks.** An address has 24 bits, of which the top eight are the bank. The location counter carries the bank, which only `.org` (or `--origin`) sets. It cannot pass the end of its bank. All bytes of a program lie in one bank, so an image never exceeds 64K. A label has its full 24-bit address as its value.
 
 **Addresses in the bank of the code.** An address up to `$FFFF` is an address within a bank, whichever the CPU uses. A larger one names its bank:
 
@@ -178,6 +178,13 @@ Of the branches of a conditional, the first whose condition holds is assembled, 
 - `f:` forces the long form and `a:` the absolute one, with the bank byte dropped whatever it is.
 - A reference to a label further down is laid out in the absolute form, like on the other levels. If the label then lies in another bank, that is an error that names the prefixes.
 - The vector of `jmp (expr)` and `jml [expr]` is read from bank zero. It has to be an address up to `$FFFF`.
+- A branch target has to lie in the bank of the branch. An address in another bank is an error, however close its number is.
+
+Bank zero has no bank byte to tell it apart: a label there has a value up to `$FFFF`, and such a value means an address in whatever bank the instruction uses. From code in bank 1, `jmp reset` with `reset = $8000` therefore goes to `$018000`, and a branch to it stays in bank 1 as well. Only the long forms reach bank zero from another bank: `jml reset`, `jsl reset`, `lda f:reset`.
+
+A label in a bank above zero does not fit a 16-bit value: `.word label` and `ldx #label` are range errors there. Write `label & $ffff`, or `.faraddr` for the whole address.
+
+`<`, `>` and `^` are operators on a value, here as on the other levels: `lda >$123456` loads from the zero-page address `$34`. They do not select the size of an operand; the prefixes do.
 
 **Other forms.** `jml` is `jmp` with a long target, and `jmp` assembles it as well when the target is in another bank or in brackets. `mvn` and `mvp` take the source bank first and the destination bank second, each as a byte value with or without `#`; the destination is the first operand byte in the encoding. `brk` is one byte, as on the other levels.
 
@@ -265,7 +272,7 @@ mos65xx-disasm --cpu 65c02 -a '$c000' --source program.bin > program.s
 mos65xx-asm -c 65c02 program.s -o again.bin   # identical to program.bin
 ```
 
-The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`. No more than 64K is ever read.
+The input is read as raw bytes, from a file or stdin (`-`). An empty input is an error, and so is an image that does not fit between its start address and `$FFFF`, the end of its bank on the 65C816. No more than 64K is ever read.
 
 Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
@@ -312,9 +319,9 @@ $1000 main
 1024 start
 ```
 
-A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`), and no two addresses can share a name; the file is rejected otherwise, with the line at fault. Naming an address twice is allowed, and the last name wins.
+A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`) of at most 128 characters, no two addresses can share a name, and at most 65,536 addresses can have one; the file is rejected otherwise, with the line at fault. Naming an address twice is allowed, and the last name wins.
 
-A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
+A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`, and `BRL` and `PER` on the 65C816). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
 
 `mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is an address of the CPU level the source ends at. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image: a run that cannot write the table does not touch the image.
 

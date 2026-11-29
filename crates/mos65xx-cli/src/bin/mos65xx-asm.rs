@@ -125,10 +125,9 @@ fn run(args: Args) -> Result<(), String> {
             args.cpu
         )
     })?;
+    // Whether the level has this address is for the assembler to say: the
+    // source may select another level.
     let origin = parse_address(&args.origin).map_err(|e| format!("--origin: {e}"))?;
-    if origin > cpu.max_address() {
-        return Err(format!("--origin: the {cpu} has no address ${origin:06x}"));
-    }
     // Everything about the arguments is settled before any input is read.
     let output_path = output_path(&args)?;
     let reading_stdin = is_dash(&args.input);

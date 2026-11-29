@@ -64,6 +64,7 @@ use mos65xx_core::opcodes::{Mode, Size, TABLE, Widths, auto_size};
 use mos65xx_core::tokens::split_args;
 
 use crate::expr::{Lookup, eval_expr};
+use crate::output::address;
 
 /// Resolves one identifier against a symbol table. `lenient` turns unknown
 /// names into zero (pass 1 layout) instead of an error and records it in
@@ -489,9 +490,16 @@ fn choose_mode(
         Shape::IndexX(_) => by_size(sizes(Mode::AbsoluteX)),
         Shape::IndexY(_) => by_size(sizes(Mode::AbsoluteY)),
         Shape::IndexS(_) => pick(Mode::StackRelative),
-        // A branch mnemonic has no other form: the address is its target.
-        Shape::Bare(_) if has(Mode::Relative) => Ok(Mode::Relative),
-        Shape::Bare(_) if has(Mode::RelativeLong) => Ok(Mode::RelativeLong),
+        // A branch mnemonic has no other form: the address is its target,
+        // and its size is not for the source to choose.
+        Shape::Bare(_) if has(Mode::Relative) || has(Mode::RelativeLong) => match operand.forced {
+            Some(size) => Err(format!(
+                "{mnemonic}: a branch target takes no `{}` prefix",
+                size.prefix()
+            )),
+            None if has(Mode::Relative) => Ok(Mode::Relative),
+            None => Ok(Mode::RelativeLong),
+        },
         Shape::Bare(_) => by_size(sizes(Mode::Absolute)),
     }
 }
@@ -583,29 +591,35 @@ fn operand_u8(
 /// address within that bank, and so does any bank where `a:` forced the
 /// absolute form. `in_bank_zero` marks the operands the CPU reads from
 /// bank zero whatever the program bank is (the vector of `JMP (abs)` and
-/// `JML [abs]`); no bank byte is dropped from those.
+/// `JML [abs]`); no bank byte is dropped from those. `hint` says what the
+/// source can write instead when the bank does not fit.
 fn operand_u16(
     mnemonic: &str,
     text: &str,
     cpu: Cpu,
     forced: bool,
     in_bank_zero: bool,
+    hint: &str,
     res: &SymResolver<'_>,
 ) -> Result<u16, EncodeError> {
     let v = eval_settled(text, res)?;
     if let Ok(word) = u16::try_from(v) {
         return Ok(word);
     }
-    let banked = cpu == Cpu::M65816 && (0x1_0000..=0xFF_FFFF).contains(&v) && !in_bank_zero;
-    if banked && (forced || v >> 16 == i64::from(res.pc >> 16)) {
+    let banked = cpu == Cpu::M65816 && (0x1_0000..=0xFF_FFFF).contains(&v);
+    if banked && !in_bank_zero && (forced || v >> 16 == i64::from(res.pc >> 16)) {
         return Ok(v as u16);
     }
-    Err(if banked {
-        format!(
-            "{mnemonic}: address ${v:06X} is in another bank than the instruction; `f:` makes it a long address, `a:` drops the bank"
-        )
-    } else {
-        format!("{mnemonic}: address out of range: {v} (0..=65535)")
+    Err(match (banked, in_bank_zero) {
+        (true, true) => format!(
+            "{mnemonic}: the vector is read from bank zero, and {} is not there",
+            address(v as u32)
+        ),
+        (true, false) => format!(
+            "{mnemonic}: address {} is in another bank than the instruction{hint}",
+            address(v as u32)
+        ),
+        _ => format!("{mnemonic}: address out of range: {v} (0..=65535)"),
     })
 }
 
@@ -615,11 +629,14 @@ fn operand_u16(
 /// The program counter is 16 bits wide and wraps within its bank, so a
 /// branch at `$0000` reaches `$FFFF` with displacement -3. A target given
 /// as an address of that bank, with or without the bank byte, may
-/// therefore lie one bank size away; any other target has to be within
-/// reach as written.
+/// therefore lie one bank size away. An address in another bank cannot be
+/// reached at all, however near its number is. A value that is no address
+/// of the CPU comes from arithmetic past an end of the address space
+/// (`*-3` at `$0000`) and has to be within reach as written.
 fn branch_offset(
     mnemonic: &str,
     text: &str,
+    cpu: Cpu,
     pc: u32,
     len: u8,
     long: bool,
@@ -633,6 +650,12 @@ fn branch_offset(
         false => i8::try_from(*d).is_ok(),
     };
     let in_bank = (0..=0xFFFF).contains(&target) || (bank..=bank + 0xFFFF).contains(&target);
+    if !in_bank && (0..=i64::from(cpu.max_address())).contains(&target) {
+        return Err(format!(
+            "{mnemonic}: branch target {} is in another bank than the instruction",
+            address(target as u32)
+        ));
+    }
     let wrapped = (target & 0xFFFF) - (next & 0xFFFF);
     let around = [0, 0x1_0000, -0x1_0000]
         .into_iter()
@@ -665,7 +688,7 @@ pub fn encode_instruction(
     if plan.mode == Mode::BitBranch {
         let (zp, target) = bit_branch_operands(mnemonic, operands)?;
         out.push(operand_u8(mnemonic, "zero-page", zp, res)?);
-        out.push(branch_offset(mnemonic, target, pc, plan.len, false, res)? as u8);
+        out.push(branch_offset(mnemonic, target, cpu, pc, plan.len, false, res)? as u8);
         return Ok(out);
     }
     if plan.mode == Mode::BlockMove {
@@ -679,7 +702,15 @@ pub fn encode_instruction(
     let need = || expr.ok_or_else(|| format!("{mnemonic}: missing operand"));
     let word = |in_bank_zero: bool| {
         let forced = operand.forced == Some(Size::Absolute);
-        operand_u16(mnemonic, need()?, cpu, forced, in_bank_zero, res)
+        // Name only the prefixes this operand can take.
+        let hint = match plan.mode.sizes() {
+            Some(([_, _, Some(long)], _)) if modes_for(cpu, mnemonic).contains_key(&long) => {
+                "; `f:` makes it a long address, `a:` drops the bank"
+            }
+            Some(_) => "; `a:` drops the bank",
+            None => "",
+        };
+        operand_u16(mnemonic, need()?, cpu, forced, in_bank_zero, hint, res)
     };
     match plan.mode {
         Mode::Implied | Mode::Accumulator | Mode::BitBranch | Mode::BlockMove => {}
@@ -721,10 +752,10 @@ pub fn encode_instruction(
             out.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
         }
         Mode::Relative => {
-            out.push(branch_offset(mnemonic, need()?, pc, plan.len, false, res)? as u8)
+            out.push(branch_offset(mnemonic, need()?, cpu, pc, plan.len, false, res)? as u8)
         }
         Mode::RelativeLong => {
-            let offset = branch_offset(mnemonic, need()?, pc, plan.len, true, res)?;
+            let offset = branch_offset(mnemonic, need()?, cpu, pc, plan.len, true, res)?;
             out.extend_from_slice(&offset.to_le_bytes());
         }
     }
@@ -1147,8 +1178,30 @@ mod tests {
         assert_eq!(ok("bne $018005"), [0xD0, 0x03]);
         assert_eq!(ok("bne $8005"), [0xD0, 0x03]);
         assert_eq!(ok("brl $010000"), [0x82, 0xFD, 0x7F]);
-        assert!(at("bne $028005").is_err());
-        assert!(at("brl $028005").is_err());
+        // An address in another bank is no target, however near it is.
+        let edge = |text: &str| assemble_at(WIDE, text, &HashMap::new(), 0x01_FFE0);
+        for text in ["bne $020005", "brl $020005", "per $020005", "bne $028005"] {
+            let e = edge(text).unwrap_err();
+            assert!(e.contains("is in another bank"), "{text}: {e}");
+        }
+        let e = assemble_at(WIDE, "brl $01ff00", &HashMap::new(), 0x02_0000).unwrap_err();
+        assert!(
+            e.contains("branch target $01FF00 is in another bank"),
+            "{e}"
+        );
+        assert_eq!(edge("bne $01ffe0").unwrap(), [0xD0, 0xFE]);
+        // A size prefix is not for a branch.
+        for text in ["bne f:$8010", "brl a:$018010", "bne z:$018010"] {
+            assert!(at(text).unwrap_err().contains("takes no"), "{text}");
+        }
+        assert!(asm(Cpu::M6502, "bne a:*").is_err());
+        // The hint names what the operand can take.
+        let e = at("lda $028000,y").unwrap_err();
+        assert!(e.contains("`a:` drops") && !e.contains("f:"), "{e}");
+        let e = at("jmp ($028000,x)").unwrap_err();
+        assert!(e.ends_with("than the instruction"), "{e}");
+        let e = at("jmp ($018123)").unwrap_err();
+        assert!(e.contains("read from bank zero"), "{e}");
         let low = |text: &str| assemble_at(WIDE, text, &HashMap::new(), 0x01_0000).unwrap();
         assert_eq!(low("bra $01ffff"), [0x80, 0xFD]);
         assert_eq!(low("bra *-1"), [0x80, 0xFD]);

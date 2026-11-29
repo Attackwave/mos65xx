@@ -160,16 +160,10 @@ impl Assembler {
         let mut cpu = self.cpu;
         let mut widths = Widths::default();
         let mut errors = 0usize;
-        if pc > i64::from(cpu.max_address()) + 1 {
-            let message = format!(
-                "the origin {} is beyond the addresses of the {cpu}",
-                address(self.origin)
-            );
-            diags.push(Diagnostic::error(message, main_name, 1));
-            return Err(AssemblyFailed);
-        }
         // First address of the bank the location counter runs in, and the
-        // bank the bytes emitted so far lie in.
+        // bank the bytes emitted so far lie in. Whether the level has the
+        // origin at all shows at the first statement that needs it: the
+        // source may select another level before.
         let mut bank = bank_base(cpu, pc);
         let mut image_bank: Option<i64> = None;
 
@@ -192,6 +186,8 @@ impl Assembler {
                         Some(c) => {
                             cpu = c;
                             widths = Widths::default();
+                            // The new level may count banks differently.
+                            bank = bank_base(cpu, pc);
                         }
                         None => fail(format!("unknown CPU `{name}`")),
                     }
@@ -214,13 +210,10 @@ impl Assembler {
                 }
                 StmtKind::Org(text) => {
                     match eval_at(text, pc, &symbols) {
-                        // `$10000`, one past the last address, is where the
-                        // counter stands after a byte at `$FFFF`. On the
-                        // 65816 it is the first address of bank 1.
-                        Ok(v)
-                            if (0..=ADDRESS_SPACE.max(i64::from(cpu.max_address())))
-                                .contains(&v) =>
-                        {
+                        // One past the last address is where the counter
+                        // stands after a byte there: `$10000`, which on the
+                        // 65816 is the first address of bank 1 instead.
+                        Ok(v) if (0..=i64::from(cpu.max_address()) + 1).contains(&v) => {
                             pc = v;
                             bank = bank_base(cpu, v);
                             items.push(Item::Org(v as u32));
@@ -278,15 +271,27 @@ impl Assembler {
                     }
                 }
             };
+            let before = pc;
             pc += len;
             emitted += len;
-            if pc > bank + ADDRESS_SPACE {
-                fail(match bank {
-                    0 => "location counter passes $FFFF".to_string(),
-                    _ => format!(
+            let last = i64::from(cpu.max_address());
+            let end = (bank + ADDRESS_SPACE).min(last + 1);
+            if pc > end {
+                // The counter stood beyond the end before this statement
+                // (an origin, or where a change of level left it), or in a
+                // bank the level does not have.
+                fail(if before > end || (bank != 0 && bank > last) {
+                    format!(
+                        "the {cpu} has no address {} for the location counter",
+                        address(before as u32)
+                    )
+                } else if bank == 0 {
+                    "location counter passes $FFFF".to_string()
+                } else {
+                    format!(
                         "location counter passes the end of bank ${:02X}",
                         bank >> 16
-                    ),
+                    )
                 });
                 return Err(AssemblyFailed);
             }
@@ -693,7 +698,18 @@ far = $7e2000
         assert!(failed && e[0].contains("bank $01 and in bank $02"), "{e:?}");
         let (failed, _, r) = wide(".org $ffffff\n nop\nend:\n");
         assert!(!failed && r.symbols["end"] == 0x100_0000);
-        let (failed, e, _) = wide(".org $1000000\n");
+        // One past the last address is where the counter may stand, as
+        // on the other levels, and nothing can be put there.
+        let (failed, _, r) = wide(".org $ffffff\n nop\n.org *\nend:\n");
+        assert!(!failed && r.symbols["end"] == 0x100_0000);
+        let (failed, e, _) = wide(".org $1000000\n nop\n");
+        assert!(
+            failed && e[0].contains("the 65816 has no address $1000000"),
+            "{e:?}"
+        );
+        let (failed, e, _) = wide(".org $ffffff\n nop\n nop\n");
+        assert!(failed && e[0].contains("end of bank $FF"), "{e:?}");
+        let (failed, e, _) = wide(".org $1000001\n");
         assert!(failed && e[0].contains("out of range"), "{e:?}");
         // Labels without code may stand in other banks.
         let (failed, _, r) = wide(".org $7e0000\nram:\n.org $018000\n lda ram\n");
@@ -706,16 +722,38 @@ far = $7e2000
             "{e:?}"
         );
 
-        // An origin the level does not have.
-        let mut a = Assembler::new(Cpu::M65816, 0x100_0001);
-        assert!(a.assemble("test.s", " nop\n").is_err());
+        // An origin the level does not have shows at the first statement
+        // that needs it; the source may select another level before that.
+        let at = |cpu: Cpu, origin: u32, src: &str| {
+            let mut a = Assembler::new(cpu, origin);
+            let failed = a.assemble("test.s", src).is_err();
+            let messages: Vec<String> = a.diags.iter().map(|d| d.message.clone()).collect();
+            (failed, messages, a.result)
+        };
+        let (failed, e, _) = at(Cpu::M65816, 0x100_0001, " nop\n");
         assert!(
-            a.diags[0].message.contains("beyond the addresses"),
-            "{:?}",
-            a.diags
+            failed && e[0].contains("the 65816 has no address $1000001"),
+            "{e:?}"
         );
-        let mut a = Assembler::new(Cpu::M6502, 0x1_0001);
-        assert!(a.assemble("test.s", "").is_err());
+        let (failed, e, _) = at(Cpu::M6502, 0x01_8000, " nop\n");
+        assert!(
+            failed && e[0].contains("the 6502 has no address $018000"),
+            "{e:?}"
+        );
+        let (failed, _, r) = at(Cpu::M6502, 0x01_8000, ".setcpu \"65816\"\n nop\n");
+        assert!(!failed && r.runs[0].pc == 0x01_8000);
+        assert!(!at(Cpu::M6502, 0x01_8000, "").0);
+        // Leaving the 65816 leaves its banks: the other levels have no
+        // code above `$FFFF`.
+        let mixed = ".org $018000\n nop\n.setcpu \"6502\"\nl: nop\n";
+        let (failed, e, _) = at(Cpu::M65816, 0, mixed);
+        assert!(
+            failed && e[0].contains("the 6502 has no address $018001"),
+            "{e:?}"
+        );
+        let mixed = ".org $8000\n nop\n.setcpu \"6502\"\n nop\n.setcpu \"65816\"\n xba\n";
+        let (failed, _, r) = at(Cpu::M65816, 0, mixed);
+        assert!(!failed && image(&r) == [0xEA, 0xEA, 0xEB]);
     }
 
     #[test]

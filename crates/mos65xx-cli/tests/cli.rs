@@ -128,8 +128,8 @@ fn diagnostics_and_exit_code() {
     s.file("latin1.s", b"    nop\n    nop ; caf\xe9\n");
     fails_with(&s.run(ASM, &["latin1.s"]), "line 2 is not valid UTF-8");
     fails_with(&s.run(ASM, &["warn.s", "--cpu", "z80"]), "unknown CPU");
-    let out = s.run(ASM, &["warn.s", "--origin", "$10000"]);
-    fails_with(&out, "the 6502 has no address $010000");
+    let out = s.run(ASM, &["warn.s", "--origin", "$10001"]);
+    fails_with(&out, "the 6502 has no address $010001");
     fails_with(&s.run(ASM, &["warn.s", "--origin", "$1000000"]), "24 bits");
 }
 
@@ -356,6 +356,30 @@ L018005:
     ));
     let srec = String::from_utf8(s.read("origin.srec")).unwrap();
     assert!(srec.contains("\nS206FF8000A901D0\n"), "{srec}");
+    // An origin with a bank byte is for the level the source selects.
+    s.file("level.s", ".setcpu \"65816\"\n    xba\n");
+    ok(&s.run(ASM, &["--origin", "$018000", "level.s", "-f", "intel-hex"]));
+    assert!(
+        s.read("level.hex")
+            .starts_with(b":020000040001F9\n:01800000EB94\n")
+    );
+    let out = s.run(ASM, &["--origin", "$018000", "origin.s"]);
+    fails_with(&out, "the 6502 has no address $018000");
+    // A name the disassembler would have to repeat without bound.
+    s.file("long.sym", format!("$018000 {}\n", "n".repeat(129)));
+    let args = [
+        "-c",
+        "65816",
+        "-a",
+        "$018000",
+        "--symbols",
+        "long.sym",
+        "prog.bin",
+    ];
+    fails_with(
+        &s.run(DISASM, &args),
+        "long.sym:1: a name of 129 characters is longer than the 128",
+    );
 }
 
 #[test]

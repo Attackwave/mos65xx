@@ -35,6 +35,17 @@ use mos65xx_core::tokens::is_symbol_name;
 
 use crate::decoder::{Decoded, decode, format_operand};
 
+/// The longest name a label may be given. A name is written out in every
+/// line that refers to it, and a bank has room for more than twenty
+/// thousand branches to one address: without a bound, a short image and
+/// one long name make an output of any size.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// The most names an image may be given: one for each address of a bank.
+/// With [`MAX_NAME_LEN`] it keeps the source [`Disassembler::source`]
+/// writes within what the assembler reads.
+pub const MAX_NAMES: usize = 0x1_0000;
+
 /// Why an image or a label was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -47,6 +58,10 @@ pub enum Error {
     InvalidName(String),
     /// The name is already given to another address.
     DuplicateName(String),
+    /// The name has this many bytes, more than [`MAX_NAME_LEN`].
+    NameTooLong(usize),
+    /// [`MAX_NAMES`] addresses have a name already.
+    TooManyNames,
 }
 
 impl fmt::Display for Error {
@@ -67,6 +82,11 @@ impl fmt::Display for Error {
             }
             Error::InvalidName(name) => write!(f, "`{name}` is not a valid symbol name"),
             Error::DuplicateName(name) => write!(f, "the name `{name}` is used twice"),
+            Error::NameTooLong(len) => write!(
+                f,
+                "a name of {len} characters is longer than the {MAX_NAME_LEN} a label may have"
+            ),
+            Error::TooManyNames => write!(f, "more than {MAX_NAMES} addresses are given a name"),
         }
     }
 }
@@ -146,8 +166,9 @@ impl Disassembler {
     /// Name an address. The name wins over a generated one, is defined on
     /// the line it falls on and is used for branches to it. Naming an
     /// address again replaces its name. A name has to be a symbol name the
-    /// assembler accepts, no two addresses can share one, and the address
-    /// has to be one the CPU level has.
+    /// assembler accepts of at most [`MAX_NAME_LEN`] bytes, no two
+    /// addresses can share one, the address has to be one the CPU level
+    /// has, and at most [`MAX_NAMES`] addresses can have a name.
     pub fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error> {
         if addr > self.cpu.max_address() {
             return Err(Error::NoSuchAddress {
@@ -155,11 +176,17 @@ impl Disassembler {
                 cpu: self.cpu,
             });
         }
+        if name.len() > MAX_NAME_LEN {
+            return Err(Error::NameTooLong(name.len()));
+        }
         if !is_symbol_name(name) {
             return Err(Error::InvalidName(name.to_string()));
         }
         if self.labels.get(&addr).is_some_and(|old| old == name) {
             return Ok(());
+        }
+        if self.labels.len() == MAX_NAMES && !self.labels.contains_key(&addr) {
+            return Err(Error::TooManyNames);
         }
         if !self.names.insert(name.to_string()) {
             return Err(Error::DuplicateName(name.to_string()));
@@ -391,6 +418,22 @@ mod tests {
         d.add_label(0, "second").unwrap();
         d.add_label(1, "first").unwrap();
         assert_eq!(d.disassemble()[0].label.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn names_are_bounded() {
+        let mut d = dis(&[0xEA], 0, Cpu::M65816);
+        d.add_label(0, &"n".repeat(MAX_NAME_LEN)).unwrap();
+        assert_eq!(
+            d.add_label(1, &"n".repeat(MAX_NAME_LEN + 1)),
+            Err(Error::NameTooLong(MAX_NAME_LEN + 1))
+        );
+        for addr in 1..MAX_NAMES as u32 {
+            d.add_label(addr, &format!("n{addr}")).unwrap();
+        }
+        assert_eq!(d.add_label(0x7E_0000, "one_more"), Err(Error::TooManyNames));
+        // An address that has a name can still get another one.
+        d.add_label(5, "five").unwrap();
     }
 
     #[test]
