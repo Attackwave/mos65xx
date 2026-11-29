@@ -43,7 +43,7 @@ cargo fmt --all -- --check
 
 A change to the opcode tables (`crates/mos65xx-core/src/opcodes.rs`), the encoder (`crates/mos65xx-asm/src/encoder.rs`) or the disassembler must keep the round-trip tests in `crates/mos65xx-disasm/tests/roundtrip.rs` passing: whatever the disassembler prints has to assemble back to the same bytes. A change to parsing needs a unit test next to the code it changes.
 
-The files in `crates/mos65xx-asm/tests/goldens/` are third-party reference data. Do not edit them to make a test pass.
+The files in `crates/mos65xx-asm/tests/goldens/` are reference data, most of it third-party; the `README.md` there says where each file comes from. Do not edit them to make a test pass.
 
 ### 4. Coding Guidelines
 
@@ -66,6 +66,6 @@ The files in `crates/mos65xx-asm/tests/goldens/` are third-party reference data.
 
 ### 6. Branch & Release Protections
 
-- `main` is a protected branch: changes land via a Pull Request, and the PR's CI checks (build on three platforms, the MSRV check, `cargo audit` and the fuzz smoke run) must pass before merging.
+- `main` is a protected branch: changes land via a Pull Request, and the PR's CI checks (build on three platforms, the MSRV check and the fuzz smoke run) must pass before merging. `cargo audit` runs as well and is reported, but a new advisory does not block a merge.
 - Release tags (`v*`) are protected once pushed: they cannot be deleted or force-moved to a different commit.
 - Publishing release binaries requires manual maintainer approval (a GitHub Environment gate) before the build runs.
