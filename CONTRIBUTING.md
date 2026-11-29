@@ -39,6 +39,7 @@ Please ensure all tests, clippy, and formatting checks pass before submitting a 
 cargo test --all
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 A change to the opcode tables (`crates/mos65xx-core/src/opcodes.rs`), the encoder (`crates/mos65xx-asm/src/encoder.rs`) or the disassembler must keep the round-trip tests in `crates/mos65xx-disasm/tests/roundtrip.rs` passing: whatever the disassembler prints has to assemble back to the same bytes. A change to parsing needs a unit test next to the code it changes.
@@ -51,7 +52,7 @@ The files in `crates/mos65xx-asm/tests/goldens/` are reference data, most of it 
 - **English Comments**: Keep comments and variable names entirely in English.
 - **`cargo fmt`/`cargo clippy`**: Code must be clean under `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings`.
 - **No panics on input**: Source text and binary images are untrusted. A malformed input is a diagnostic, never a panic, and never unbounded work.
-- **Conventional Commits**: We encourage formatting your commit messages in the Conventional Commits style (e.g. `feat: ...`, `fix: ...`, `docs: ...`, `build: ...`).
+- **Commit messages**: A short imperative title (`Fix the S-Record checksum`), then a body that says what changed and why.
 
 ### 5. Submitting a Pull Request (PR)
 
@@ -69,3 +70,11 @@ The files in `crates/mos65xx-asm/tests/goldens/` are reference data, most of it 
 - `main` is a protected branch: changes land via a Pull Request, and the PR's CI checks (build on three platforms, the MSRV check and the fuzz smoke run) must pass before merging. `cargo audit` runs as well and is reported, but a new advisory does not block a merge.
 - Release tags (`v*`) are protected once pushed: they cannot be deleted or force-moved to a different commit.
 - Publishing release binaries requires manual maintainer approval (a GitHub Environment gate) before the build runs.
+
+### 7. Cutting a Release
+
+1. Open a pull request titled `Release X.Y.Z` that sets `version` in the workspace `Cargo.toml` and updates both lock files (`cargo update --workspace`, and the same in `fuzz/`).
+2. Squash-merge it with that title as the commit title. The release workflow reads the version from the title of the commit on `main` and checks it against `Cargo.toml`; any other title releases nothing.
+3. Approve the `release` environment when the workflow asks. The build jobs test and build on every platform, the publish job creates the tag `vX.Y.Z`, the release, `SHA256SUMS` and the build attestations.
+
+Pushing a tag `vX.Y.Z` by hand works as well, for a commit that is on `main`.

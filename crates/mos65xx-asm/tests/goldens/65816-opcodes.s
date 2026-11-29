@@ -2,7 +2,7 @@
 
         brk
         ora ($12,x)
-        cop #$12
+        cop $12
         ora $12,s
         tsb $12
         ora $12
@@ -66,9 +66,9 @@
         and $789abc,x
         rti
         eor ($12,x)
-        wdm #$12
+        wdm $12
         eor $12,s
-        mvp $12,$34
+        mvp #$12,#$34
         eor $12
         lsr $12
         eor [$12]
@@ -84,7 +84,7 @@
         eor ($12),y
         eor ($12)
         eor ($12,s),y
-        mvn $12,$34
+        mvn #$12,#$34
         eor $12,x
         lsr $12,x
         eor [$12],y

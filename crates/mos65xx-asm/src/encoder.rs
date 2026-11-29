@@ -22,7 +22,7 @@
 //! | `(expr)` | zero-page indirect, or `JMP (abs)` |
 //! | `[expr]` / `[expr],y` | indirect long (65816), or `JML [abs]` |
 //! | `expr,s` / `(expr,s),y` | stack-relative (65816) |
-//! | `expr, expr` | `BBRn`/`BBSn`: zero-page address and branch target; `MVN`/`MVP`: source and destination bank |
+//! | `expr, expr` | `BBRn`/`BBSn`: zero-page address and branch target; `MVN`/`MVP`: source and destination, each `#bank` or a 24-bit address |
 //!
 //! Blanks around commas, parentheses and brackets do not matter. An operand
 //! counts as parenthesized only when its first parenthesis closes at its
@@ -412,21 +412,56 @@ fn bit_branch_operands<'a>(
     }
 }
 
-/// The two operands of a block move, source bank first. Each is a byte
-/// value and may be written as an immediate.
+/// The two operands of a block move, source first: each a bank byte
+/// written as an immediate (`#$7e`), or an address whose bank is meant
+/// (`$7e2000`).
 fn block_move_operands<'a>(
     mnemonic: &str,
     text: &'a str,
 ) -> Result<(&'a str, &'a str), EncodeError> {
-    let bank = |field: &'a str| {
-        let expr = field.strip_prefix('#').unwrap_or(field).trim();
-        (!expr.is_empty()).then_some(expr)
-    };
     match split_args(text).as_slice() {
-        [source, destination] => bank(source).zip(bank(destination)),
-        _ => None,
+        [source, destination] if !source.is_empty() && !destination.is_empty() => {
+            Ok((source, destination))
+        }
+        _ => Err(format!("{mnemonic}: takes a source and a destination bank")),
     }
-    .ok_or_else(|| format!("{mnemonic}: takes a source bank and a destination bank"))
+}
+
+/// The bank byte a block-move operand names. `#expr` is the bank itself.
+/// Any other value is an address, and its bank is meant; an address
+/// without a bank byte is refused, because `mvn $7e,$7f` reads as two
+/// bank-zero addresses where a bank number may have been meant.
+fn block_move_bank(
+    mnemonic: &str,
+    what: &str,
+    field: &str,
+    res: &SymResolver<'_>,
+) -> Result<u8, EncodeError> {
+    match field.strip_prefix('#') {
+        Some(expr) => operand_u8(mnemonic, what, expr.trim(), res),
+        None => {
+            let v = eval_settled(field, res)?;
+            match v {
+                0x1_0000..=0xFF_FFFF => Ok((v >> 16) as u8),
+                0..=0xFFFF => Err(format!(
+                    "{mnemonic}: `{field}` is an address in bank zero; write `#{field}` for bank {v}, or `#0`"
+                )),
+                _ => Err(format!("{mnemonic}: {what} address out of range: {v}")),
+            }
+        }
+    }
+}
+
+/// The modes `mnemonic` is assembled in on `cpu`. `JMP` takes the long
+/// forms of `JML` as well.
+fn assembled_modes(cpu: Cpu, mnemonic: &str) -> HashMap<Mode, u8> {
+    let mut modes = modes_for(cpu, mnemonic);
+    if mnemonic == "jmp" {
+        for (mode, opcode) in modes_for(cpu, "jml") {
+            modes.entry(mode).or_insert(opcode);
+        }
+    }
+    modes
 }
 
 /// Pick the mode for one operand against the available modes. `value` is
@@ -471,6 +506,9 @@ fn choose_mode(
         Shape::None if has(Mode::Accumulator) => Ok(Mode::Accumulator),
         Shape::None => pick(Mode::Implied),
         Shape::Accumulator => pick(Mode::Accumulator),
+        // `cop $12` and `wdm $12`: an instruction with no other form takes
+        // a bare value as its immediate operand.
+        Shape::Bare(_) if modes.len() == 1 && has(Mode::Immediate) => Ok(Mode::Immediate),
         // The 65816 has the immediate form in the width of a register.
         Shape::Immediate(_) if has(Mode::ImmediateM) => Ok(Mode::ImmediateM),
         Shape::Immediate(_) if has(Mode::ImmediateX) => Ok(Mode::ImmediateX),
@@ -481,6 +519,10 @@ fn choose_mode(
         Shape::ParenX(_) => pick(Mode::IndexedIndirect),
         Shape::ParenY(_) => pick(Mode::IndirectIndexed),
         Shape::Paren(_) if has(Mode::ZeropageIndirect) => Ok(Mode::ZeropageIndirect),
+        // `jml ($zzzz)` is another spelling of `jml [$zzzz]`.
+        Shape::Paren(_) if !has(Mode::Indirect) && has(Mode::AbsoluteIndirectLong) => {
+            Ok(Mode::AbsoluteIndirectLong)
+        }
         Shape::Paren(_) => pick(Mode::Indirect),
         Shape::ParenSY(_) => pick(Mode::StackRelativeIndirectY),
         // `jml [$zzzz]` takes a 16-bit vector address like `jmp ($zzzz)`.
@@ -531,12 +573,22 @@ pub fn plan_instruction(
     operands: &str,
     res: &SymResolver<'_>,
 ) -> Result<Plan, EncodeError> {
-    let mut modes = modes_for(cpu, mnemonic);
-    if mnemonic == "jmp" {
-        // `JML` is `JMP` with a long target: both names assemble it.
-        for (mode, opcode) in modes_for(cpu, "jml") {
-            modes.entry(mode).or_insert(opcode);
-        }
+    let modes = assembled_modes(cpu, mnemonic);
+    if mnemonic == "brk" && !operands.trim().is_empty() {
+        // `brk $12`: the byte after `BRK` is skipped by the CPU and read
+        // by the handler as a signature, so it may be given here.
+        let operand = shape_of(operands).map_err(|e| format!("{mnemonic}: {e}"))?;
+        return match operand.shape {
+            Shape::Bare(e) | Shape::Immediate(e) if operand.forced.is_none() => {
+                eval_op(e, res)?;
+                Ok(Plan {
+                    mode: Mode::Immediate,
+                    opcode: 0x00,
+                    len: 2,
+                })
+            }
+            _ => Err(format!("{mnemonic}: takes no operand or a signature byte")),
+        };
     }
     if modes.is_empty() {
         return Err(format!(
@@ -551,8 +603,9 @@ pub fn plan_instruction(
         Mode::BitBranch
     } else if modes.contains_key(&Mode::BlockMove) {
         let (source, destination) = block_move_operands(mnemonic, operands)?;
-        eval_op(source, res)?;
-        eval_op(destination, res)?;
+        for field in [source, destination] {
+            eval_op(field.strip_prefix('#').unwrap_or(field).trim(), res)?;
+        }
         Mode::BlockMove
     } else {
         let operand = shape_of(operands).map_err(|e| format!("{mnemonic}: {e}"))?;
@@ -693,8 +746,10 @@ pub fn encode_instruction(
     }
     if plan.mode == Mode::BlockMove {
         let (source, destination) = block_move_operands(mnemonic, operands)?;
-        out.push(operand_u8(mnemonic, "destination bank", destination, res)?);
-        out.push(operand_u8(mnemonic, "source bank", source, res)?);
+        // Checked in the order written, encoded destination first.
+        let source = block_move_bank(mnemonic, "source", source, res)?;
+        out.push(block_move_bank(mnemonic, "destination", destination, res)?);
+        out.push(source);
         return Ok(out);
     }
     let operand = shape_of(operands).map_err(|e| format!("{mnemonic}: {e}"))?;
@@ -704,7 +759,7 @@ pub fn encode_instruction(
         let forced = operand.forced == Some(Size::Absolute);
         // Name only the prefixes this operand can take.
         let hint = match plan.mode.sizes() {
-            Some(([_, _, Some(long)], _)) if modes_for(cpu, mnemonic).contains_key(&long) => {
+            Some(([_, _, Some(long)], _)) if assembled_modes(cpu, mnemonic).contains_key(&long) => {
                 "; `f:` makes it a long address, `a:` drops the bank"
             }
             Some(_) => "; `a:` drops the bank",
@@ -999,7 +1054,13 @@ mod tests {
         assert!(asm(Cpu::M6502, "jmp -1").is_err());
         let e = asm(Cpu::M6502, "nope").unwrap_err();
         assert!(e.contains("unknown instruction"), "{e}");
-        assert!(asm(Cpu::M6502, "brk 1").is_err());
+        // `brk` may carry its signature byte, on every level.
+        assert_eq!(asm(Cpu::M6502, "brk").unwrap(), [0x00]);
+        assert_eq!(asm(Cpu::M6502, "brk 1").unwrap(), [0x00, 0x01]);
+        assert_eq!(asm(Cpu::M65816, "brk #$ff").unwrap(), [0x00, 0xFF]);
+        assert!(asm(Cpu::M6502, "brk 256").is_err());
+        assert!(asm(Cpu::M6502, "brk $12,x").is_err());
+        assert!(asm(Cpu::M6502, "brk a:$12").is_err());
         assert!(asm(Cpu::M6502, "lda").is_err());
     }
 
@@ -1054,6 +1115,9 @@ mod tests {
         assert_eq!(ok("pei ($12)"), [0xD4, 0x12]);
         assert_eq!(ok("cop #$12"), [0x02, 0x12]);
         assert_eq!(ok("wdm #$12"), [0x42, 0x12]);
+        assert_eq!(ok("cop $12"), [0x02, 0x12]);
+        assert_eq!(ok("wdm $12"), [0x42, 0x12]);
+        assert_eq!(ok("jml ($1234)"), [0xDC, 0x34, 0x12]);
         assert_eq!(ok("xba"), [0xEB]);
         assert_eq!(ok("rtl"), [0x6B]);
         assert_eq!(ok("inc"), [0x1A]);
@@ -1062,8 +1126,17 @@ mod tests {
         assert_eq!(ok("jmp [$1234]"), [0xDC, 0x34, 0x12]);
         assert_eq!(ok("jmp $1234"), [0x4C, 0x34, 0x12]);
         // The source bank is written first and encoded last.
-        assert_eq!(ok("mvn $7e,$7f"), [0x54, 0x7F, 0x7E]);
+        // `#` marks a bank byte; any other operand is an address whose
+        // bank is meant, and has to have one.
+        assert_eq!(ok("mvn #$7e,#$7f"), [0x54, 0x7F, 0x7E]);
         assert_eq!(ok("mvp #1, # 2"), [0x44, 0x02, 0x01]);
+        assert_eq!(ok("mvn $7e2000,$7f0000"), [0x54, 0x7F, 0x7E]);
+        assert_eq!(ok("mvn #$7e,$7f8000"), [0x54, 0x7F, 0x7E]);
+        let e = asm(WIDE, "mvn $7e,$7f").unwrap_err();
+        assert!(
+            e.contains("address in bank zero") && e.contains("`#$7e`"),
+            "{e}"
+        );
         // Long branches reach the whole bank and wrap in it.
         assert_eq!(ok("brl *+3"), [0x82, 0x00, 0x00]);
         assert_eq!(ok("per *+$1234"), [0x62, 0x31, 0x12]);
@@ -1082,9 +1155,10 @@ mod tests {
             "jsl ($1234)",
             "jsr $123456",
             "lda $1000000",
-            "mvn $7e",
-            "mvn $7e,$7f,$80",
-            "mvn $100,$7f",
+            "mvn #$7e",
+            "mvn #$7e,#$7f,#$80",
+            "mvn #$100,#$7f",
+            "mvn $1000000,#$7f",
             "mvn ,$7f",
             "mvn #,$7f",
             "brl $123456",
@@ -1255,7 +1329,7 @@ mod tests {
         assert!(encode_instruction(Cpu::M6502, "lda", &plan, "a", 0, &res).is_err());
         let plan = plan_instruction(Cpu::M65C02, narrow, "bbr0", "1, *", &res).unwrap();
         assert!(encode_instruction(Cpu::M65C02, "bbr0", &plan, "1", 0, &res).is_err());
-        let plan = plan_instruction(Cpu::M65816, narrow, "mvn", "1, 2", &res).unwrap();
+        let plan = plan_instruction(Cpu::M65816, narrow, "mvn", "#1, #2", &res).unwrap();
         assert!(encode_instruction(Cpu::M65816, "mvn", &plan, "1", 0, &res).is_err());
     }
 }

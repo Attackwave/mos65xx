@@ -234,7 +234,7 @@ fn a_failed_symbol_table_leaves_no_image() {
     let s = Scratch::new("symfail");
     s.file("prog.s", PROGRAM);
     let out = s.run(ASM, &["prog.s", "--sym", "missing/prog.sym"]);
-    fails_with(&out, "cannot write symbol table");
+    fails_with(&out, "symbol table: cannot write");
     assert!(!s.exists("prog.bin"));
 }
 
@@ -380,6 +380,130 @@ L018005:
         &s.run(DISASM, &args),
         "long.sym:1: a name of 129 characters is longer than the 128",
     );
+}
+
+#[test]
+fn no_run_replaces_a_file_it_reads() {
+    let s = Scratch::new("reads");
+    s.file("defs.inc", "V = 7\n");
+    s.file("data.bin", [1, 2]);
+    s.file(
+        "prog.s",
+        ".include \"defs.inc\"\n    lda #V\n    .incbin \"data.bin\"\n",
+    );
+    // The CLI wires the include path and the directory of the source.
+    fs::create_dir_all(s.0.join("lib")).unwrap();
+    s.file("lib/more.inc", "W = 9\n");
+    s.file("deep.s", ".include \"more.inc\"\n    .byte W\n");
+    ok(&s.run(ASM, &["deep.s", "-I", "lib"]));
+    assert_eq!(s.read("deep.bin"), [9]);
+    for args in [
+        vec!["prog.s", "-o", "defs.inc"],
+        vec!["prog.s", "-o", "data.bin"],
+        vec!["prog.s", "-o", "out.bin", "--sym", "./defs.inc"],
+    ] {
+        fails_with(&s.run(ASM, &args), "which the source reads");
+    }
+    assert_eq!(s.read("defs.inc"), b"V = 7\n");
+    assert_eq!(s.read("data.bin"), [1, 2]);
+    ok(&s.run(ASM, &["prog.s"]));
+    assert_eq!(s.read("prog.bin"), [0xA9, 7, 1, 2]);
+    // Switched off, the source reads nothing.
+    let out = s.run(ASM, &["prog.s", "--no-file-access", "-o", "x.bin"]);
+    fails_with(&out, "file access is disabled");
+
+    // A file redirected into stdin is an input too.
+    #[cfg(unix)]
+    {
+        let redirect = |tool: &str, args: &[&str], file: &str| {
+            let input = fs::File::open(s.0.join(file)).unwrap();
+            Command::new(tool)
+                .args(args)
+                .current_dir(&s.0)
+                .stdin(input)
+                .output()
+                .unwrap()
+        };
+        let out = redirect(ASM, &["-", "-o", "prog.s"], "prog.s");
+        fails_with(&out, "would overwrite the source");
+        s.file("img.bin", IMAGE);
+        let out = redirect(DISASM, &["-", "-o", "img.bin"], "img.bin");
+        fails_with(&out, "would overwrite the input '<stdin>'");
+        assert_eq!(s.read("img.bin"), IMAGE);
+    }
+    let out = s.run(DISASM, &["-", "--symbols", "-"]);
+    fails_with(&out, "one input only");
+}
+
+#[test]
+fn a_failed_disassembly_creates_no_output() {
+    let s = Scratch::new("atomic");
+    s.file("img.bin", IMAGE);
+    s.file("bad.sym", "$c000 start\nnonsense\n");
+    let args = [
+        "-a",
+        "$c000",
+        "--symbols",
+        "bad.sym",
+        "img.bin",
+        "-o",
+        "new.lst",
+    ];
+    fails_with(&s.run(DISASM, &args), "bad.sym:2");
+    assert!(!s.exists("new.lst"));
+    // Written in one piece; no temporary file stays behind.
+    ok(&s.run(DISASM, &["-a", "$c000", "img.bin", "-o", "new.lst"]));
+    let names: Vec<_> = fs::read_dir(&s.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+}
+
+#[test]
+fn diagnostics_quote_input_safely() {
+    let s = Scratch::new("quote");
+    s.file("evil.s", " \u{1b}[31mEVIL\u{1b}[0m\n");
+    let out = s.run(ASM, &["evil.s"]);
+    assert!(!stderr(&out).contains('\u{1b}'), "{}", stderr(&out));
+    assert!(stderr(&out).contains("\\u{1b}[31mevil"), "{}", stderr(&out));
+    // A long line in a symbol file is quoted in part.
+    s.file("img.bin", IMAGE);
+    s.file("long.sym", "x".repeat(100_000));
+    let out = s.run(DISASM, &["--symbols", "long.sym", "img.bin"]);
+    fails_with(&out, "long.sym:1:");
+    assert!(stderr(&out).len() < 1000, "{}", stderr(&out).len());
+}
+
+#[test]
+fn every_symbol_table_is_a_symbol_file() {
+    let s = Scratch::new("table");
+    let long = "n".repeat(129);
+    s.file("prog.s", format!(".org $c000\n{long}:\nstart: nop\n"));
+    ok(&s.run(ASM, &["prog.s", "--sym", "prog.sym"]));
+    let sym = String::from_utf8(s.read("prog.sym")).unwrap();
+    assert!(sym.contains("(name too long for --symbols)"), "{sym}");
+    let out = s.run(
+        DISASM,
+        &["-a", "$c000", "--symbols", "prog.sym", "prog.bin"],
+    );
+    ok(&out);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with("start:\n")
+    );
+    // More names than the disassembler takes are counted, not listed.
+    let many: String = (0..70_000).map(|i| format!("e{i} = {i}\n")).collect();
+    s.file("many.s", many + "    nop\n");
+    ok(&s.run(ASM, &["many.s", "--sym", "many.sym"]));
+    let sym = String::from_utf8(s.read("many.sym")).unwrap();
+    assert!(
+        sym.ends_with("; 4464 more symbols are not listed\n"),
+        "{}",
+        &sym[sym.len() - 80..]
+    );
+    ok(&s.run(DISASM, &["--symbols", "many.sym", "many.bin"]));
 }
 
 #[test]

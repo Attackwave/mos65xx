@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -7,7 +5,9 @@ use clap::{Parser, ValueEnum};
 use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::{generate_binary, generate_intel_hex, generate_srecord};
 use mos65xx_asm::{MAX_EXPANDED_BYTES, decode_source};
-use mos65xx_cli::{is_dash, parse_address, read_bounded, report, same_file, symbol_table};
+use mos65xx_cli::{
+    is_dash, parse_address, read_bounded, report, same_file, symbol_table, write_output,
+};
 use mos65xx_core::Cpu;
 use mos65xx_core::errors::Severity;
 
@@ -49,6 +49,11 @@ struct Args {
     /// is written
     #[arg(long = "Werror")]
     werror: bool,
+
+    /// Refuse `.include` and `.incbin`: the source cannot read any file.
+    /// For assembling a source from an untrusted origin
+    #[arg(long)]
+    no_file_access: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -56,21 +61,6 @@ enum OutputFormatArg {
     Binary,
     Srecord,
     IntelHex,
-}
-
-/// Writes output to a file, or to stdout when the path is `-`.
-fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
-    if !is_dash(path) {
-        return fs::write(path, data)
-            .map_err(|e| format!("cannot write '{}': {}", path.display(), e));
-    }
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(data).and_then(|()| stdout.flush()) {
-        // The reader closed the pipe (`| xxd | head`): cut short on
-        // purpose, not an error.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        other => other.map_err(|e| format!("cannot write to stdout: {e}")),
-    }
 }
 
 /// Where the output goes, checked against everything it must not replace.
@@ -92,7 +82,7 @@ fn output_path(args: &Args) -> Result<PathBuf, String> {
     };
     // An assembler that silently replaces its source with the image is a
     // data-loss trap, most easily sprung by the default name.
-    if !reading_stdin && !is_dash(&output) && same_file(&args.input, &output) {
+    if !is_dash(&output) && same_file(&args.input, &output) {
         return Err(format!(
             "the output '{}' would overwrite the source; choose another name with -o",
             output.display()
@@ -102,7 +92,7 @@ fn output_path(args: &Args) -> Result<PathBuf, String> {
         if is_dash(sym) {
             return Err("--sym takes a file name, not `-`".to_string());
         }
-        if !reading_stdin && same_file(&args.input, sym) {
+        if same_file(&args.input, sym) {
             return Err(format!(
                 "the symbol file '{}' would overwrite the source",
                 sym.display()
@@ -143,6 +133,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let mut asm = Assembler::new(cpu, origin);
     asm.include_paths.clone_from(&args.include_paths);
+    asm.file_access = !args.no_file_access;
     if !reading_stdin {
         asm.source_root = args.input.parent().map(Path::to_path_buf);
     }
@@ -191,10 +182,20 @@ fn run(args: Args) -> Result<(), String> {
     // does not touch the image, so a new image always has its table. The
     // reverse does not hold; a table whose image could not be written
     // stays.
+    // Neither file may replace one the source read.
+    let targets = std::iter::once(&output_path).chain(&args.sym);
+    for target in targets.filter(|t| !is_dash(t)) {
+        if let Some(read) = assembled.files_read.iter().find(|f| same_file(f, target)) {
+            return Err(format!(
+                "'{}' would overwrite '{}', which the source reads",
+                target.display(),
+                read.display()
+            ));
+        }
+    }
     if let Some(sym_path) = &args.sym {
         let table = symbol_table(&assembled.symbols, &input_name, assembled.cpu.max_address());
-        fs::write(sym_path, table)
-            .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;
+        write_output(sym_path, table.as_bytes()).map_err(|e| format!("symbol table: {e}"))?;
     }
     write_output(&output_path, &output_data)?;
 

@@ -13,7 +13,8 @@ opcode and then the immediate operands once more for 16-bit registers. Its
 image was not produced by this assembler. Each instruction was written out
 from the opcode number and the byte order of its operand, and the mnemonic
 and addressing mode of every opcode were compared with two independently
-maintained opcode tables.
+maintained opcode tables. ca65 (cc65 2.19, `ca65 65816-opcodes.s && ld65 -t
+none`) assembles the listing as it is to the same image.
 
 Each listing has one line per opcode, in opcode order, and selects its CPU
 with a leading `.setcpu`. The `.ref` file is the image the listing assembles

@@ -81,6 +81,9 @@ pub fn format_operand(d: &Decoded, resolve: impl Fn(u32) -> String) -> Option<St
         Mode::Implied => return None,
         Mode::Accumulator => "a".to_string(),
         // One byte, or two for a 16-bit register.
+        // The signature byte of `COP` and `WDM` is written bare, which both
+        // this assembler and others read.
+        Mode::Immediate if matches!(d.mnemonic, "cop" | "wdm") => zp(b[0]),
         Mode::Immediate | Mode::ImmediateM | Mode::ImmediateX => match b {
             [low, high] => format!("#${high:02x}{low:02x}"),
             _ => format!("#{}", zp(b[0])),
@@ -103,8 +106,9 @@ pub fn format_operand(d: &Decoded, resolve: impl Fn(u32) -> String) -> Option<St
         Mode::AbsoluteIndirectLong => format!("[{}]", abs()),
         Mode::StackRelative => format!("{},s", zp(b[0])),
         Mode::StackRelativeIndirectY => format!("({},s),y", zp(b[0])),
-        // Source bank first; it is the second operand byte.
-        Mode::BlockMove => format!("{},{}", zp(b[1]), zp(b[0])),
+        // Source bank first; it is the second operand byte. `#` marks a
+        // bank byte: without it the operand would be an address.
+        Mode::BlockMove => format!("#{},#{}", zp(b[1]), zp(b[0])),
         Mode::BitBranch => {
             let t = d.target.expect("bit branch without target");
             format!("{}, {}", zp(b[0]), resolve(t))
@@ -178,7 +182,8 @@ mod tests {
         assert_eq!(text(&[0xDC, 0x34, 0x12], 0, narrow), "[$1234]");
         assert_eq!(text(&[0xA3, 0x12], 0, narrow), "$12,s");
         assert_eq!(text(&[0xB3, 0x12], 0, narrow), "($12,s),y");
-        assert_eq!(text(&[0x54, 0x7F, 0x7E], 0, narrow), "$7e,$7f");
+        assert_eq!(text(&[0x54, 0x7F, 0x7E], 0, narrow), "#$7e,#$7f");
+        assert_eq!(text(&[0x02, 0x12], 0, narrow), "$12");
         // Branches stay in the bank of the instruction and wrap there.
         assert_eq!(text(&[0xD0, 0x02], 0x01_8000, narrow), "$018004");
         assert_eq!(text(&[0x80, 0xFD], 0x01_0000, narrow), "$01ffff");

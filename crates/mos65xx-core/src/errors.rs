@@ -1,6 +1,33 @@
 //! Diagnostics shared by the assembler and its front ends.
+//!
+//! A diagnostic quotes source text, which is untrusted. Its message is
+//! therefore cut to [`MAX_MESSAGE_CHARS`] characters, and control and line
+//! separator characters in it are escaped, so that one diagnostic is one
+//! line of bounded length on a terminal.
 
 use std::fmt;
+
+/// The most characters a diagnostic message keeps.
+pub const MAX_MESSAGE_CHARS: usize = 400;
+
+/// `text` as it can be shown on one line of a terminal: control
+/// characters and the Unicode line and paragraph separators escaped, and
+/// cut after `max` characters with `…` marking the cut.
+pub fn printable(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max * 2));
+    for (count, c) in text.chars().enumerate() {
+        if count == max {
+            out.push('…');
+            break;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// Severity level for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +49,8 @@ impl Diagnostic {
     pub fn error(message: impl Into<String>, filename: &str, line_no: usize) -> Self {
         Self {
             severity: Severity::Error,
-            message: message.into(),
-            filename: filename.to_string(),
+            message: printable(&message.into(), MAX_MESSAGE_CHARS),
+            filename: printable(filename, MAX_MESSAGE_CHARS),
             line_no,
         }
     }
@@ -59,5 +86,19 @@ mod tests {
         let d = Diagnostic::warning("odd", "a.s", 3);
         assert_eq!(d.to_string(), "a.s:3: warning: odd");
         assert_eq!(Diagnostic::error("bad", "a.s", 1).severity, Severity::Error);
+    }
+
+    #[test]
+    fn messages_are_one_bounded_line() {
+        let d = Diagnostic::error("a\u{1b}[31mb\nc\u{2028}d", "x\ry.s", 1);
+        assert_eq!(
+            d.to_string(),
+            "x\\ry.s:1: error: a\\u{1b}[31mb\\nc\\u{2028}d"
+        );
+        let long = Diagnostic::error("m".repeat(1 << 20), "a.s", 1);
+        assert_eq!(long.message.chars().count(), MAX_MESSAGE_CHARS + 1);
+        assert!(long.message.ends_with('…'));
+        assert_eq!(printable("ab", 2), "ab");
+        assert_eq!(printable("abc", 2), "ab…");
     }
 }

@@ -137,7 +137,8 @@ fn file_contents() {
     fs::create_dir_all(s.0.join("dir")).unwrap();
     let e = s.assemble("    .incbin \"dir\"\n").unwrap_err();
     assert!(e[0].contains("not a readable regular file"), "{e:?}");
-    assert!(s.assemble(".include \"dir\"\n").is_err());
+    let e = s.assemble(".include \"dir\"\n").unwrap_err();
+    assert!(e[0].contains("not found as a regular file"), "{e:?}");
     let e = s.assemble("    .incbin \"missing.bin\"\n").unwrap_err();
     assert!(e[0].contains("main.s:1: error: .incbin"), "{e:?}");
 
@@ -164,6 +165,47 @@ fn including_is_not_free() {
     s.file("f8.inc", "; nothing\n");
     let e = s.assemble(".include \"f0.inc\"\n    nop\n").unwrap_err();
     assert!(e[0].contains("expands to more than"), "{e:?}");
+
+    // Comments and blank lines are text the run reads: a file of nothing
+    // else is charged its size, and included under another spelling it is
+    // still the same file, read once.
+    s.file(
+        "comments.inc",
+        format!("; {}\n", "x".repeat(78)).repeat(70_000),
+    );
+    let spellings = |count: usize| -> String {
+        (0..count)
+            .map(|n| format!(".include \"{}comments.inc\"\n", "./".repeat(n)))
+            .collect::<String>()
+            + "    nop\n"
+    };
+    assert_eq!(s.assemble(&spellings(2)).unwrap(), [0xEA]);
+    let e = s.assemble(&spellings(6)).unwrap_err();
+    assert!(e[0].contains("expands to more than"), "{e:?}");
+    let mut asm = Assembler::new(Cpu::M6502, 0);
+    let main = s.file(
+        "twice.s",
+        ".include \"line.inc\"\n.include \"./line.inc\"\n nop\n",
+    );
+    s.file("line.inc", ".org 0\n");
+    asm.assemble(&main, &fs::read_to_string(&main).unwrap())
+        .unwrap();
+    assert_eq!(
+        asm.result.files_read.len(),
+        1,
+        "{:?}",
+        asm.result.files_read
+    );
+
+    // A binary in a loop is read once, however often it is inserted.
+    s.file("empty.bin", []);
+    let mut asm = Assembler::new(Cpu::M6502, 0);
+    asm.source_root = Some(s.0.clone());
+    let src = ".rept 200000\n    .incbin \"empty.bin\"\n.endr\n    nop\n";
+    let started = std::time::Instant::now();
+    asm.assemble("loop.s", src).unwrap();
+    assert_eq!(asm.result.files_read.len(), 1);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 
     // An include in a loop is charged every time, but read once.
     s.file("line.inc", ".org 0\n");

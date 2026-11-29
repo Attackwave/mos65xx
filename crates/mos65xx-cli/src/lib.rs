@@ -7,8 +7,9 @@ use std::fs;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
+use mos65xx_core::errors::printable;
 use mos65xx_core::utils::parse_number;
-use mos65xx_disasm::disassembler::address;
+use mos65xx_disasm::disassembler::{MAX_NAME_LEN, MAX_NAMES, address};
 
 /// `-` means stdin or stdout. Everything else is a filesystem path,
 /// including `./-`, the escape hatch for a file literally named `-`.
@@ -17,9 +18,48 @@ pub fn is_dash(p: &Path) -> bool {
 }
 
 /// Print a line to stderr. A closed or full stderr is not worth a panic:
-/// the exit code still tells the caller what happened.
+/// the exit code still tells the caller what happened. The message may
+/// quote input, so control characters are escaped and its length bounded.
 pub fn report(message: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "{message}");
+    let line = printable(&message.to_string(), 2000);
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Write `data` to `path`, or to stdout for `-`, so that a run that fails
+/// leaves an existing file as it was: a regular file, or a name with no
+/// file yet, is written under a temporary name in the same directory and
+/// then renamed into place. Anything else (a device such as `/dev/null`)
+/// is written directly. A closed pipe on stdout is not an error: the
+/// reader stopped on purpose (`| head`).
+pub fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::ErrorKind;
+    let shown = || format!("'{}'", path.display());
+    if is_dash(path) {
+        let mut stdout = std::io::stdout().lock();
+        return match stdout.write_all(data).and_then(|()| stdout.flush()) {
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+            other => other.map_err(|e| format!("cannot write to stdout: {e}")),
+        };
+    }
+    let replaceable = match fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    if !replaceable {
+        return fs::write(path, data).map_err(|e| format!("cannot write {}: {e}", shown()));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("cannot write {}: not a file name", shown()))?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp = path.with_file_name(temp_name);
+    let written = fs::write(&temp, data).and_then(|()| fs::rename(&temp, path));
+    written.map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot write {}: {e}", shown())
+    })
 }
 
 /// Parse an address: `$hex`, `0xhex` or decimal, up to the 24 bits of the
@@ -71,7 +111,8 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
-/// Whether two paths name the same file, existing or not.
+/// Whether two paths name the same file, existing or not. `-` stands for
+/// stdin, which is a file too when the shell redirected one into it.
 ///
 /// Two files that exist are compared by identity where the platform tells
 /// it, which also sees through hard links; elsewhere, and for a file that
@@ -80,11 +121,18 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+        let stdin = |p: &Path| {
+            if is_dash(p) {
+                Path::new("/dev/stdin").to_path_buf()
+            } else {
+                p.to_path_buf()
+            }
+        };
+        if let (Ok(a), Ok(b)) = (fs::metadata(stdin(a)), fs::metadata(stdin(b))) {
             return (a.dev(), a.ino()) == (b.dev(), b.ino());
         }
     }
-    resolved(a) == resolved(b)
+    !is_dash(a) && !is_dash(b) && resolved(a) == resolved(b)
 }
 
 /// Render a symbol table as a symbol file: one `name = $address` line per
@@ -94,6 +142,10 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// labels, whose names no other source can use, are listed as comments,
 /// so that the file stays valid input for `mos65xx-disasm --symbols` at
 /// that level.
+///
+/// The file is kept within what the disassembler reads: a name longer
+/// than it accepts is written as a comment too, and after
+/// [`MAX_NAMES`] lines the rest are counted in a closing comment instead.
 pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str, max_address: u32) -> String {
     let mut names: Vec<&String> = symbols.keys().collect();
     // Case-insensitive order, ties broken by the exact name, so the file
@@ -103,9 +155,15 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str, max_address: u3
     // on its comment line.
     let title = title.replace(['\n', '\r'], " ");
     let mut out = format!("; Symbol table for {title}\n\n");
-    for name in names {
+    let omitted = names.len().saturating_sub(MAX_NAMES);
+    for name in names.into_iter().take(MAX_NAMES) {
         let value = symbols[name];
         let addr = u32::try_from(value).ok().filter(|a| *a <= max_address);
+        if name.len() > MAX_NAME_LEN {
+            let short: String = name.chars().take(MAX_NAME_LEN).collect();
+            let _ = writeln!(out, "; {short}… = {value} (name too long for --symbols)");
+            continue;
+        }
         let _ = match addr {
             Some(addr) if name.contains('@') => {
                 writeln!(out, "; {name:<18} = {} (local)", address(addr))
@@ -113,6 +171,9 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str, max_address: u3
             Some(addr) => writeln!(out, "{name:<20} = {}", address(addr)),
             None => writeln!(out, "; {name:<18} = {value} (not an address)"),
         };
+    }
+    if omitted > 0 {
+        let _ = writeln!(out, "; {omitted} more symbols are not listed");
     }
     out
 }
@@ -135,13 +196,16 @@ pub struct BadLine {
 /// Parse a symbol file: `address name` or `name = address` per line, blank
 /// lines and `#`/`;` comments ignored. Whether a name is one the
 /// assembler accepts is for the caller to check.
-pub fn parse_symbol_file(text: &str) -> Result<Vec<SymbolEntry>, BadLine> {
-    let mut entries = Vec::new();
+///
+/// The entries come one at a time, so that a large file is applied as it
+/// is read rather than held twice. A bad line carries at most 200
+/// characters of its text.
+pub fn parse_symbol_file(text: &str) -> impl Iterator<Item = Result<SymbolEntry, BadLine>> + '_ {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (index, raw) in text.lines().enumerate() {
+    text.lines().enumerate().filter_map(|(index, raw)| {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
+            return None;
         }
         let fields = match line.split_once('=') {
             Some((name, addr)) => Some((addr, name)),
@@ -156,17 +220,11 @@ pub fn parse_symbol_file(text: &str) -> Result<Vec<SymbolEntry>, BadLine> {
                 name: name.to_string(),
             })
         });
-        match entry {
-            Some(entry) => entries.push(entry),
-            None => {
-                return Err(BadLine {
-                    line: index + 1,
-                    text: line.to_string(),
-                });
-            }
-        }
-    }
-    Ok(entries)
+        Some(entry.ok_or_else(|| BadLine {
+            line: index + 1,
+            text: line.chars().take(200).collect(),
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -187,8 +245,7 @@ mod tests {
 
     fn entries(text: &str) -> Vec<(usize, u32, String)> {
         parse_symbol_file(text)
-            .unwrap()
-            .into_iter()
+            .map(|e| e.unwrap())
             .map(|e| (e.line, e.addr, e.name))
             .collect()
     }
@@ -213,7 +270,8 @@ mod tests {
             ("= $1000", 1),
             ("name =", 1),
         ] {
-            assert_eq!(parse_symbol_file(bad).unwrap_err().line, line, "{bad:?}");
+            let first_bad = parse_symbol_file(bad).find_map(Result::err).unwrap();
+            assert_eq!(first_bad.line, line, "{bad:?}");
         }
     }
 
