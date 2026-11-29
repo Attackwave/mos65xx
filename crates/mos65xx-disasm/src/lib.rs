@@ -8,10 +8,11 @@
 //!
 //! ```
 //! use mos65xx_core::Cpu;
+//! use mos65xx_core::opcodes::Widths;
 //! use mos65xx_disasm::decoder::{decode, format_operand};
 //!
 //! // LDA #$12
-//! let d = decode(&[0xA9, 0x12], 0, 0x800, Cpu::M6502).unwrap();
+//! let d = decode(&[0xA9, 0x12], 0, 0x800, Cpu::M6502, Widths::default()).unwrap();
 //! assert_eq!(d.mnemonic, "lda");
 //! assert_eq!(format_operand(&d, |t| format!("${t:04x}")), Some("#$12".into()));
 //! ```

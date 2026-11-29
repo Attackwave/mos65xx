@@ -92,6 +92,9 @@ pub enum StmtKind {
     Reserve { count: String, fill: Option<String> },
     /// `.incbin "file"`.
     IncBin(String),
+    /// `.a8` / `.a16` / `.i8` / `.i16`: the width of the accumulator, or
+    /// of the index registers when `index` is set (65816).
+    Width { index: bool, wide: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -802,7 +805,16 @@ fn emit_line(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
         ".setcpu" => Some(StmtKind::SetCpu(strip_quotes(args).to_string())),
         ".byte" | ".dc.b" => data(1, line, ctx),
         ".word" | ".dw" | ".dc.w" => data(2, line, ctx),
+        ".faraddr" => data(3, line, ctx),
         ".long" | ".dc.l" => data(4, line, ctx),
+        ".a8" | ".a16" | ".i8" | ".i16" if args.is_empty() => Some(StmtKind::Width {
+            index: word.starts_with(".i"),
+            wide: word.ends_with("16"),
+        }),
+        ".a8" | ".a16" | ".i8" | ".i16" => {
+            ctx.error(format!("unexpected text after `{word}`"), line);
+            None
+        }
         ".ds" | ".block" => match split_args(args).as_slice() {
             [count] => Some(StmtKind::Reserve {
                 count: ctx.qualify(count, line),

@@ -2,9 +2,18 @@
 
 The `*-opcodes.s` listings and the `*-opcodes.ref` images in this directory
 are unmodified copies of the opcode test files of the cc65 project
-(`test/asm/opcodes/` in <https://github.com/cc65/cc65>). They are covered by
-the license below. Everything else in this repository is under the MIT
-license in the `LICENSE` file at the repository root.
+(`test/asm/opcodes/` in <https://github.com/cc65/cc65>), with one exception
+named below. They are covered by the license below. Everything else in this
+repository is under the MIT license in the `LICENSE` file at the repository
+root.
+
+`65816-opcodes.s` and `65816-opcodes.ref` are this project's own, under the
+MIT license: the cc65 project has no such pair. The listing has one line per
+opcode and then the immediate operands once more for 16-bit registers. Its
+image was not produced by this assembler. Each instruction was written out
+from the opcode number and the byte order of its operand, and the mnemonic
+and addressing mode of every opcode were compared with two independently
+maintained opcode tables.
 
 Each listing has one line per opcode, in opcode order, and selects its CPU
 with a leading `.setcpu`. The `.ref` file is the image the listing assembles

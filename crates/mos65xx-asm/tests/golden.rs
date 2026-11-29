@@ -1,7 +1,7 @@
 //! Golden tests: assemble each `tests/goldens/*.s` opcode listing and
 //! compare the image byte for byte against the matching `.ref`.
 //!
-//! The listings are unmodified third-party files (see
+//! All but the 65816 listing are unmodified third-party files (see
 //! `tests/goldens/README.md`). Each selects its CPU level with a leading
 //! `.setcpu`, so every test starts from the default level.
 
@@ -43,4 +43,9 @@ fn golden_65c02() {
 #[test]
 fn golden_w65c02() {
     check("w65c02");
+}
+
+#[test]
+fn golden_65816() {
+    check("65816");
 }

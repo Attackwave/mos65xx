@@ -128,7 +128,9 @@ fn diagnostics_and_exit_code() {
     s.file("latin1.s", b"    nop\n    nop ; caf\xe9\n");
     fails_with(&s.run(ASM, &["latin1.s"]), "line 2 is not valid UTF-8");
     fails_with(&s.run(ASM, &["warn.s", "--cpu", "z80"]), "unknown CPU");
-    fails_with(&s.run(ASM, &["warn.s", "--origin", "$10000"]), "16 bits");
+    let out = s.run(ASM, &["warn.s", "--origin", "$10001"]);
+    fails_with(&out, "the 6502 has no address $010001");
+    fails_with(&s.run(ASM, &["warn.s", "--origin", "$1000000"]), "24 bits");
 }
 
 #[test]
@@ -264,6 +266,123 @@ fn local_labels_stay_out_of_the_symbol_file() {
 }
 
 #[test]
+fn the_wide_level_end_to_end() {
+    let s = Scratch::new("wide");
+    let program = "\
+        .org $018000
+RAM = $7e0000
+start:  rep #$30
+        .a16
+        .i16
+        lda #$1234
+@loop:  dex
+        bne @loop
+        sta RAM
+        jml start
+";
+    s.file("prog.s", program);
+    let image = [
+        0xC2, 0x30, 0xA9, 0x34, 0x12, 0xCA, 0xD0, 0xFD, 0x8F, 0x00, 0x00, 0x7E, 0x5C, 0x00, 0x80,
+        0x01,
+    ];
+    ok(&s.run(ASM, &["-c", "65816", "prog.s", "--sym", "prog.sym"]));
+    assert_eq!(s.read("prog.bin"), image);
+    // Addresses carry their bank in the symbol file, and the 65816 takes
+    // them back.
+    let sym = String::from_utf8(s.read("prog.sym")).unwrap();
+    assert!(sym.contains("start                = $018000\n"), "{sym}");
+    assert!(sym.contains("RAM                  = $7e0000\n"), "{sym}");
+    assert!(
+        sym.contains("; start@loop         = $018005 (local)\n"),
+        "{sym}"
+    );
+    let base = ["-c", "65816", "-a", "$018000", "--symbols", "prog.sym"];
+    let out = s.run(DISASM, &[&base[..], &["prog.bin"]].concat());
+    ok(&out);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "\
+RAM = $7e0000
+start:
+018000:  rep #$30
+018002:  lda #$1234
+L018005:
+018005:  dex
+018006:  bne L018005
+018008:  sta $7e0000
+01800c:  jml $018000
+"
+    );
+    ok(&s.run(
+        DISASM,
+        &[&base[..], &["--source", "prog.bin", "-o", "again.s"]].concat(),
+    ));
+    let source = String::from_utf8(s.read("again.s")).unwrap();
+    assert!(
+        source.contains("        .a16\n        .i16\n        lda #$1234\n"),
+        "{source}"
+    );
+    ok(&s.run(ASM, &["-c", "65816", "again.s"]));
+    assert_eq!(s.read("again.bin"), image);
+
+    // The record formats carry the bank.
+    ok(&s.run(ASM, &["-c", "65816", "prog.s", "-f", "srecord"]));
+    let srec = String::from_utf8(s.read("prog.srec")).unwrap();
+    assert!(
+        srec.contains("\nS214018000C230A93412CAD0FD8F00007E5C008001"),
+        "{srec}"
+    );
+    assert!(srec.ends_with("\nS8040180007A\n"), "{srec}");
+    ok(&s.run(ASM, &["-c", "65816", "prog.s", "-f", "intel-hex"]));
+    let hex = String::from_utf8(s.read("prog.hex")).unwrap();
+    assert!(
+        hex.starts_with(":020000040001F9\n:10800000C230A93412CAD0FD8F00007E5C008001"),
+        "{hex}"
+    );
+
+    // The level comes from the command line or from the source; the
+    // other levels have neither the bank nor the instructions.
+    fails_with(&s.run(ASM, &["prog.s"]), "out of range");
+    let out = s.run(DISASM, &["-a", "$018000", "prog.bin"]);
+    fails_with(&out, "the 6502 has no address $018000");
+    let out = s.run(DISASM, &["--symbols", "prog.sym", "prog.bin"]);
+    fails_with(&out, "prog.sym:3: the 6502 has no address $7e0000");
+    s.file("origin.s", "    lda #1\n");
+    ok(&s.run(
+        ASM,
+        &[
+            "-c", "w65c816", "--origin", "$ff8000", "origin.s", "-f", "srecord",
+        ],
+    ));
+    let srec = String::from_utf8(s.read("origin.srec")).unwrap();
+    assert!(srec.contains("\nS206FF8000A901D0\n"), "{srec}");
+    // An origin with a bank byte is for the level the source selects.
+    s.file("level.s", ".setcpu \"65816\"\n    xba\n");
+    ok(&s.run(ASM, &["--origin", "$018000", "level.s", "-f", "intel-hex"]));
+    assert!(
+        s.read("level.hex")
+            .starts_with(b":020000040001F9\n:01800000EB94\n")
+    );
+    let out = s.run(ASM, &["--origin", "$018000", "origin.s"]);
+    fails_with(&out, "the 6502 has no address $018000");
+    // A name the disassembler would have to repeat without bound.
+    s.file("long.sym", format!("$018000 {}\n", "n".repeat(129)));
+    let args = [
+        "-c",
+        "65816",
+        "-a",
+        "$018000",
+        "--symbols",
+        "long.sym",
+        "prog.bin",
+    ];
+    fails_with(
+        &s.run(DISASM, &args),
+        "long.sym:1: a name of 129 characters is longer than the 128",
+    );
+}
+
+#[test]
 fn symbols_round_trip_between_the_tools() {
     let s = Scratch::new("symbols");
     s.file("prog.s", PROGRAM);
@@ -300,7 +419,11 @@ fn symbols_round_trip_between_the_tools() {
             "bad.sym:2: the name `one` is used twice",
         ),
         ("$c000 1st\n", "bad.sym:1: `1st` is not a valid symbol name"),
-        ("\n$10000 far\n", "bad.sym:2: expected 'address name'"),
+        (
+            "\n$10000 far\n",
+            "bad.sym:2: the 6502 has no address $010000",
+        ),
+        ("\n$1000000 far\n", "bad.sym:2: expected 'address name'"),
     ] {
         s.file("bad.sym", file);
         let out = s.run(DISASM, &["--symbols", "bad.sym", "prog.bin"]);
@@ -327,7 +450,9 @@ fn input_size_is_bounded() {
     fs::write(&big, vec![0xEA; 0x1_0000]).unwrap();
     ok(&s.run(DISASM, &["big.bin"]));
     fails_with(&s.run(DISASM, &["-a", "1", "big.bin"]), "do not fit");
-    fails_with(&s.run(DISASM, &["-a", "$10000", "big.bin"]), "16 bits");
+    let out = s.run(DISASM, &["-a", "$10000", "big.bin"]);
+    fails_with(&out, "the 6502 has no address $010000");
+    fails_with(&s.run(DISASM, &["-a", "$1000000", "big.bin"]), "24 bits");
 
     // An endless input is cut off at the limit instead of filling memory.
     if Path::new("/dev/zero").exists() {

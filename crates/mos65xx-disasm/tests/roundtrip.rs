@@ -6,10 +6,10 @@ use mos65xx_asm::output::generate_binary;
 use mos65xx_core::Cpu;
 use mos65xx_disasm::disassembler::Disassembler;
 
-const CPUS: [Cpu; 3] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X];
+const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
 
 /// Assemble what `dis` renders and compare it with `image` at `origin`.
-fn check(dis: &Disassembler, cpu: Cpu, origin: u16, image: &[u8]) {
+fn check(dis: &Disassembler, cpu: Cpu, origin: u32, image: &[u8]) {
     let src = dis.source();
     // The origin of the assembler is deliberately a different one: the
     // source has to place itself.
@@ -23,13 +23,21 @@ fn check(dis: &Disassembler, cpu: Cpu, origin: u16, image: &[u8]) {
         "{cpu} at ${origin:04x}:\n{src}"
     );
     let start = runs.iter().map(|r| r.pc).min();
-    assert_eq!(start, Some(u32::from(origin)), "{cpu}:\n{src}");
+    assert_eq!(start, Some(origin), "{cpu}:\n{src}");
 }
 
-fn roundtrip(cpu: Cpu, origin: u16, image: &[u8]) {
-    let mut dis = Disassembler::new(image.to_vec(), origin).unwrap();
-    dis.set_cpu(cpu);
+fn roundtrip(cpu: Cpu, origin: u32, image: &[u8]) {
+    let dis = Disassembler::new(image.to_vec(), origin, cpu).unwrap();
     check(&dis, cpu, origin, image);
+}
+
+/// The banks an image is tried in: the only one there is, or on the 65816
+/// the first, one in the middle and the last.
+fn banks(cpu: Cpu) -> &'static [u32] {
+    match cpu {
+        Cpu::M65816 => &[0x00_0000, 0x01_0000, 0xFF_0000],
+        _ => &[0],
+    }
 }
 
 /// A small deterministic generator (xorshift64).
@@ -53,6 +61,7 @@ fn opcode_listings() {
         (Cpu::M65C02, "65sc02"),
         (Cpu::M65C02, "65c02"),
         (Cpu::M65C02, "w65c02"),
+        (Cpu::M65816, "65816"),
     ] {
         let image = std::fs::read(format!("{dir}/{name}-opcodes.ref")).unwrap();
         roundtrip(cpu, 0, &image);
@@ -60,28 +69,49 @@ fn opcode_listings() {
 }
 
 /// Every opcode with operand bytes chosen to hit the boundaries of the
-/// assembler's mode selection: zero-page-sized and absolute-sized
-/// addresses, and branch displacements in both directions.
+/// assembler's mode selection: zero-page-sized, absolute-sized and long
+/// addresses, in the bank of the image and in another one, and branch
+/// displacements in both directions. On the 65816 each is tried with
+/// every combination of register widths.
 #[test]
 fn every_opcode_with_boundary_operands() {
-    const OPERANDS: [[u8; 2]; 8] = [
-        [0x00, 0x00],
-        [0x12, 0x00],
-        [0xFF, 0x00],
-        [0x00, 0x01],
-        [0x34, 0x12],
-        [0xFF, 0xFF],
-        [0x80, 0x80],
-        [0x7F, 0x7F],
+    const OPERANDS: [[u8; 3]; 12] = [
+        [0x00, 0x00, 0x00],
+        [0x12, 0x00, 0x00],
+        [0xFF, 0x00, 0x00],
+        [0x00, 0x01, 0x00],
+        [0x34, 0x12, 0x00],
+        [0xFF, 0xFF, 0x00],
+        [0x80, 0x80, 0x00],
+        [0x7F, 0x7F, 0x00],
+        [0x12, 0x00, 0x01],
+        [0x34, 0x12, 0x01],
+        [0x34, 0x12, 0x7E],
+        [0xFF, 0xFF, 0xFF],
     ];
+    // `REP` instructions that leave each combination of register widths.
+    const WIDTHS: [&[u8]; 4] = [&[], &[0xC2, 0x20], &[0xC2, 0x10], &[0xC2, 0x30]];
     // The image is padded so that branch targets fall on lines, between
-    // lines and outside the image, and wrap around the address space at
-    // the first and last origin.
+    // lines and outside the image, and wrap around the bank at its first
+    // and last origin.
     for cpu in CPUS {
-        for origin in [0x0000, 0x0200, 0xFFFA] {
+        let widths = if cpu == Cpu::M65816 {
+            &WIDTHS[..]
+        } else {
+            &WIDTHS[..1]
+        };
+        for (bank, prefix) in banks(cpu)
+            .iter()
+            .flat_map(|b| widths.iter().map(move |w| (b, w)))
+        {
             for opcode in 0..=255u8 {
-                for [lo, hi] in OPERANDS {
-                    roundtrip(cpu, origin, &[0xEA, opcode, lo, hi, 0xEA, 0xEA]);
+                for [lo, hi, far] in OPERANDS {
+                    let mut image = prefix.to_vec();
+                    image.extend_from_slice(&[0xEA, opcode, lo, hi, far, 0xEA, 0xEA]);
+                    let last = 0x1_0000 - image.len() as u32;
+                    for origin in [0x0000, 0x0200, last] {
+                        roundtrip(cpu, bank | origin, &image);
+                    }
                 }
             }
         }
@@ -93,9 +123,11 @@ fn every_opcode_with_boundary_operands() {
 fn pseudo_random_images() {
     let mut random = Random(0x2545_F491_4F6C_DD1D);
     for cpu in CPUS {
-        for origin in [0x0000, 0x8001, 0xFE00] {
-            let image: Vec<u8> = (0..0x200).map(|_| random.next() as u8).collect();
-            roundtrip(cpu, origin, &image);
+        for bank in banks(cpu) {
+            for origin in [0x0000, 0x8001, 0xFE00] {
+                let image: Vec<u8> = (0..0x200).map(|_| random.next() as u8).collect();
+                roundtrip(cpu, bank | origin, &image);
+            }
         }
     }
 }
@@ -106,26 +138,27 @@ fn pseudo_random_images() {
 fn pseudo_random_images_with_given_names() {
     const NAMES: [&str; 8] = ["main", "x", "Y", "nop", "L0004", "byte", "loop.1", "_z"];
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    for round in 0..400 {
-        let cpu = CPUS[round % 3];
+    for round in 0..800 {
+        let cpu = CPUS[round % CPUS.len()];
         let len = 1 + (random.next() % 48) as usize;
-        let origin = match round % 4 {
-            0 => 0,
-            1 => (0x1_0000 - len) as u16,
-            _ => (random.next() % (0x1_0000 - len as u64)) as u16,
-        };
+        let bank = banks(cpu)[(random.next() % 3) as usize % banks(cpu).len()];
+        let origin = bank
+            | match round % 5 {
+                0 => 0,
+                1 => (0x1_0000 - len) as u32,
+                _ => (random.next() % (0x1_0000 - len as u64)) as u32,
+            };
         let image: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
-        let mut dis = Disassembler::new(image.clone(), origin).unwrap();
-        dis.set_cpu(cpu);
+        let mut dis = Disassembler::new(image.clone(), origin, cpu).unwrap();
         for name in NAMES.iter().take((random.next() % 9) as usize) {
             // Mostly near the image, so that branches hit the names.
-            let near = u32::from(origin) + (random.next() % (len as u64 + 8)) as u32;
+            let near = origin + (random.next() % (len as u64 + 8)) as u32;
             let addr = if random.next().is_multiple_of(4) {
-                random.next() as u16
+                random.next() as u32
             } else {
-                near.min(0xFFFF) as u16
+                near
             };
-            dis.add_label(addr, name).unwrap();
+            dis.add_label(addr & cpu.max_address(), name).unwrap();
         }
         check(&dis, cpu, origin, &image);
     }

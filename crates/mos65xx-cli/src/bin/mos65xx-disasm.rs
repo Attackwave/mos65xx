@@ -7,7 +7,7 @@ use clap::Parser;
 use mos65xx_asm::decode_source;
 use mos65xx_cli::{is_dash, parse_address, parse_symbol_file, read_bounded, report, same_file};
 use mos65xx_core::Cpu;
-use mos65xx_disasm::disassembler::Disassembler;
+use mos65xx_disasm::disassembler::{Disassembler, address};
 
 /// An image cannot be larger than the address space.
 const MAX_IMAGE_BYTES: usize = 0x1_0000;
@@ -25,11 +25,12 @@ struct Args {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Address of the first byte ($hex, 0xhex or decimal)
+    /// Address of the first byte ($hex, 0xhex or decimal; with a bank byte
+    /// on the 65816)
     #[arg(short, long, default_value = "0")]
     address: String,
 
-    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x)
+    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x, 65816)
     #[arg(short, long, default_value = "6502")]
     cpu: String,
 
@@ -60,8 +61,12 @@ fn display(path: &Path) -> String {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let cpu = Cpu::parse(&args.cpu)
-        .ok_or_else(|| format!("unknown CPU '{}' (known: 6502, 65c02, 6502x)", args.cpu))?;
+    let cpu = Cpu::parse(&args.cpu).ok_or_else(|| {
+        format!(
+            "unknown CPU '{}' (known: 6502, 65c02, 6502x, 65816)",
+            args.cpu
+        )
+    })?;
     let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
     // Checked before any input is read: the output must not replace a file
     // this run reads.
@@ -82,8 +87,7 @@ fn run(args: Args) -> Result<(), String> {
     if data.is_empty() {
         return Err(format!("empty input: {input}"));
     }
-    let mut dis = Disassembler::new(data, start_addr).map_err(|e| format!("{input}: {e}"))?;
-    dis.set_cpu(cpu);
+    let mut dis = Disassembler::new(data, start_addr, cpu).map_err(|e| format!("{input}: {e}"))?;
 
     for path in &args.symbols {
         let name = path.display();
@@ -120,17 +124,19 @@ fn run(args: Args) -> Result<(), String> {
         // A name that falls on no line still appears in operands; say
         // where it points.
         for (addr, name) in dis.unplaced_labels(&lines) {
-            writeln!(out, "{name} = ${addr:04x}")?;
+            writeln!(out, "{name} = {}", address(addr))?;
         }
         for line in &lines {
             if let Some(label) = &line.label {
                 writeln!(out, "{label}:")?;
             }
+            // Four hex digits, or six in a bank other than zero.
+            let at = &address(line.address)[1..];
             if args.raw {
                 let hex: String = line.raw_bytes.iter().map(|b| format!(" {b:02x}")).collect();
-                writeln!(out, "{:04x}:{hex}  {}", line.address, line.text)?;
+                writeln!(out, "{at}:{hex}  {}", line.text)?;
             } else {
-                writeln!(out, "{:04x}:  {}", line.address, line.text)?;
+                writeln!(out, "{at}:  {}", line.text)?;
             }
         }
         Ok(())
