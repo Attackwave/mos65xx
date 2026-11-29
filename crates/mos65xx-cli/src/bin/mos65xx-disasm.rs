@@ -1,10 +1,11 @@
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Parser;
 use mos65xx_asm::decode_source;
-use mos65xx_cli::{is_dash, parse_address, parse_symbol_file, read_bounded, report};
+use mos65xx_cli::{is_dash, parse_address, parse_symbol_file, read_bounded, report, same_file};
 use mos65xx_core::Cpu;
 use mos65xx_disasm::disassembler::Disassembler;
 
@@ -19,6 +20,10 @@ const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
 struct Args {
     /// Input binary file to disassemble (use `-` to read from stdin)
     input: PathBuf,
+
+    /// Output file (default, and `-`: stdout)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 
     /// Address of the first byte ($hex, 0xhex or decimal)
     #[arg(short, long, default_value = "0")]
@@ -58,6 +63,19 @@ fn run(args: Args) -> Result<(), String> {
     let cpu = Cpu::parse(&args.cpu)
         .ok_or_else(|| format!("unknown CPU '{}' (known: 6502, 65c02, 6502x)", args.cpu))?;
     let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
+    // Checked before any input is read: the output must not replace a file
+    // this run reads.
+    let output = args.output.as_deref().filter(|path| !is_dash(path));
+    if let Some(path) = output {
+        let inputs = std::iter::once(&args.input).chain(&args.symbols);
+        if let Some(clash) = inputs.filter(|p| !is_dash(p)).find(|p| same_file(p, path)) {
+            return Err(format!(
+                "the output '{}' would overwrite the input '{}'",
+                path.display(),
+                clash.display()
+            ));
+        }
+    }
 
     let input = display(&args.input);
     let data = read_bounded(&args.input, MAX_IMAGE_BYTES).map_err(|e| format!("{input}: {e}"))?;
@@ -84,7 +102,16 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
-    let mut out = std::io::stdout().lock();
+    // Opened only now, so that a run that fails above leaves an existing
+    // output file as it was.
+    let (shown, mut out): (String, Box<dyn Write>) = match output {
+        Some(path) => {
+            let shown = format!("'{}'", path.display());
+            let file = File::create(path).map_err(|e| format!("cannot write {shown}: {e}"))?;
+            (shown, Box::new(BufWriter::new(file)))
+        }
+        None => ("to stdout".to_string(), Box::new(std::io::stdout().lock())),
+    };
     let written = (|| -> std::io::Result<()> {
         if args.source {
             return out.write_all(dis.source().as_bytes());
@@ -112,8 +139,8 @@ fn run(args: Args) -> Result<(), String> {
     match written {
         // The reader closed the pipe (`| head`, `| grep -q`): the listing
         // was cut short on purpose, so it is not an error.
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        other => other.map_err(|e| format!("cannot write to stdout: {e}")),
+        Err(e) if output.is_none() && e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.map_err(|e| format!("cannot write {shown}: {e}")),
     }
 }
 

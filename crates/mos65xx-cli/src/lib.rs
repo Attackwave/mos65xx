@@ -71,9 +71,10 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Render a symbol table as a symbol file: one `name = $address` line per
-/// symbol whose value is a 16-bit address, sorted by name. Other values
-/// (equates that are not addresses) are listed as comments, so that the
-/// file stays valid input for `mos65xx-disasm --symbols`.
+/// symbol whose value is a 16-bit address, sorted by name. Equates that
+/// are not addresses and local labels, whose names no other source can
+/// use, are listed as comments, so that the file stays valid input for
+/// `mos65xx-disasm --symbols`.
 pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
     let mut names: Vec<&String> = symbols.keys().collect();
     // Case-insensitive order, ties broken by the exact name, so the file
@@ -83,6 +84,7 @@ pub fn symbol_table(symbols: &HashMap<String, i64>, title: &str) -> String {
     for name in names {
         let value = symbols[name];
         let _ = match u16::try_from(value) {
+            Ok(addr) if name.contains('@') => writeln!(out, "; {name:<18} = ${addr:04x} (local)"),
             Ok(addr) => writeln!(out, "{name:<20} = ${addr:04x}"),
             Err(_) => writeln!(out, "; {name:<18} = {value} (not an address)"),
         };

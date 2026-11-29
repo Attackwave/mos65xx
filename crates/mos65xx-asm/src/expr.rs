@@ -6,12 +6,18 @@
 //! expr   := shift (('+' | '-') shift)*
 //! shift  := mul (('<<' | '>>') mul)*
 //! mul    := unary (('*' | '/' | '%' | '&' | '|' | '^') unary)*
-//! unary  := ('-' | '!') unary | primary
+//! unary  := ('-' | '!' | '<' | '>') unary | primary
 //! primary:= number | '*' | '(' expr ')' | ident
 //! ```
 //!
+//! `<` and `>` in unary position take the low byte and the high byte (bits
+//! 8 to 15) of their operand. They bind like the other unary operators, so
+//! `<x+1` is `(<x)+1`.
+//!
 //! `*` in primary position is the current location counter. Numbers are
-//! `$hex`, `0xhex`, `%bin`, `'c'`, or decimal. Evaluation is done against a
+//! `$hex`, `0xhex`, `%bin`, `'c'`, or decimal. A name may contain `@`, which
+//! is how the assembler writes a local label together with its scope.
+//! Evaluation is done against a
 //! closure so the assembler decides what a name means (defined symbol,
 //! forward reference, or undefined) per pass. Arithmetic is 64-bit; a
 //! result that does not fit is an error, never a wrapped value. The caller
@@ -133,15 +139,16 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<i64, String> {
         self.skip_ws();
-        let Some(op @ (b'-' | b'!')) = self.peek() else {
+        let Some(op @ (b'-' | b'!' | b'<' | b'>')) = self.peek() else {
             return self.primary();
         };
         self.pos += 1;
         let value = self.nested(Self::unary)?;
-        if op == b'-' {
-            value.checked_neg().ok_or_else(|| OVERFLOW.into())
-        } else {
-            Ok((value == 0) as i64)
+        match op {
+            b'-' => value.checked_neg().ok_or_else(|| OVERFLOW.into()),
+            b'!' => Ok((value == 0) as i64),
+            b'<' => Ok(value & 0xFF),
+            _ => Ok((value >> 8) & 0xFF),
         }
     }
 
@@ -189,7 +196,7 @@ impl Parser<'_> {
                 if matches!(first, b'%' | b'$') {
                     self.pos += 1;
                 }
-                while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+                while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'@'))
                 {
                     self.pos += 1;
                 }
@@ -266,6 +273,41 @@ mod tests {
         assert_eq!(ev("$10^$0F"), 31);
         assert_eq!(ev("7%3"), 1);
         assert_eq!(ev("7/2"), 3);
+    }
+
+    #[test]
+    fn byte_operators() {
+        assert_eq!(ev("<$1234"), 0x34);
+        assert_eq!(ev(">$1234"), 0x12);
+        assert_eq!(ev("> $123456"), 0x34);
+        assert_eq!(ev("<-1"), 0xFF);
+        assert_eq!(ev(">-1"), 0xFF);
+        // They bind tighter than any binary operator.
+        assert_eq!(ev("<$12FF+1"), 0x100);
+        assert_eq!(ev("<($12FF+1)"), 0);
+        assert_eq!(ev(">$1234<<8"), 0x1200);
+        assert_eq!(ev("1+<$1234"), 0x35);
+        assert_eq!(ev("<>$1234"), 0x12);
+        assert_eq!(ev("<<$1234"), 0x34);
+        // In operator position they are not comparisons.
+        assert!(eval("1 < 2").is_err());
+        assert!(eval("1 > 2").is_err());
+        assert!(eval("<").is_err());
+    }
+
+    #[test]
+    fn names_may_carry_a_scope() {
+        let eval = |text| {
+            eval_expr(text, None, &|n| match n {
+                "main@loop" => Lookup::Num(7),
+                "@top" => Lookup::Num(9),
+                _ => Lookup::Undefined,
+            })
+        };
+        assert_eq!(eval("main@loop+1"), Ok(8));
+        assert_eq!(eval("<@top"), Ok(9));
+        assert!(eval("@").unwrap_err().contains("undefined symbol `@`"));
+        assert!(eval("12@3").is_err());
     }
 
     #[test]

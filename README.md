@@ -81,10 +81,12 @@ Reporting stops after 100 errors, and after 100 warnings further warnings are dr
 ### Syntax
 
 - A label is an identifier followed by `:`. An identifier starts with a letter or `_` and continues with letters, digits, `_` or `.`. Symbol names are case-sensitive; mnemonics, directives and macro names are not.
+- A label whose name starts with `@` is local (see [Local labels](#local-labels)).
 - `a` and `equ` are reserved words and cannot be symbols, in any case: `a` names the accumulator, and `equ` defines an equate.
 - `;` starts a comment.
 - Numbers: `$hex`, `0xhex`, `%binary`, decimal, and `'c'` for the code of one ASCII character. `*` is the address of the current statement.
-- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then unary `-` and `!` (logical not). Parentheses group. Arithmetic is 64-bit, and a result that does not fit is an error. A value is range-checked where it is used.
+- Operators, lowest to highest precedence: `+` `-`, then `<<` `>>`, then `*` `/` `%` `&` `|` `^`, then the unary operators `-`, `!` (logical not), `<` (low byte) and `>` (high byte, bits 8 to 15). Parentheses group. Arithmetic is 64-bit, and a result that does not fit is an error. A value is range-checked where it is used.
+- The unary operators bind tighter than any other: `#<table+1` is the low byte plus one and can exceed a byte. Write `#<(table+1)` for the low byte of the sum. There are no comparison operators.
 
 ### Operands
 
@@ -106,7 +108,7 @@ Blanks around commas and parentheses do not matter. An operand counts as parenth
 
 An address operand takes the zero-page form when its value is known and below `$100` at the point of use, and the instruction has such a form. Otherwise it takes the absolute form. This has two consequences:
 
-- A label defined further down in the source is always addressed in absolute form, even if it turns out to lie in the zero page. Define zero-page symbols before their first use.
+- A label defined further down in the source is always addressed in absolute form, even if it turns out to lie in the zero page. Define zero-page symbols before their first use. This also holds behind `<` and `>`: `lda <later` addresses the right byte, in absolute form.
 - An address below `$100` cannot be forced into the absolute form.
 
 ### Branches
@@ -129,18 +131,42 @@ A branch reaches 127 bytes forward and 128 back from the instruction that follow
 | `.if expr` | Assemble the block if `expr` is not zero |
 | `.ifeq` `.ifne` `.ifgt` `.iflt` `.ifge` `.ifle expr` | Assemble the block if `expr` compares with zero as named |
 | `.ifdef name`, `.ifndef name` | Assemble the block if the equate `name` exists, or does not |
-| `.else`, `.endif` / `.endc` | Switch branch, end the conditional |
+| `.elseif expr` | Start a further branch, assembled if no branch before it was and `expr` is not zero |
+| `.else`, `.endif` / `.endc` | Start the last branch, end the conditional |
 | `.macro name [p1, p2, ...]` … `.endmacro` | Define a macro |
 | `.rept expr` … `.endr` | Repeat the block |
 | `.warn "MSG"`, `.error "MSG"` | Emit a diagnostic |
 
-A label may stand in front of any statement, including `.if`, `.rept` and `.include`. The lines that only structure a block (`.else`, `.endif`, `.endr`, `.macro`, `.endmacro`) take neither a label nor trailing text.
+A label may stand in front of any statement, including `.if`, `.rept` and `.include`. The lines that only structure a block (`.else`, `.endif`, `.endr`, `.macro`, `.endmacro`) take neither a label nor trailing text, and `.elseif` takes no label.
 
 Data values are unsigned and must fit their size: `.byte` takes 0 to 255. Strings are for `.byte` only.
 
 ### Conditionals
 
-The branch that is not taken is skipped without being read: nothing in it is parsed, defined or included. There is no `.elseif`; nest a second `.if` in the `.else` branch.
+Of the branches of a conditional, the first whose condition holds is assembled, or the `.else` branch if none does. Every other branch is skipped without being read: nothing in it is parsed, defined or included. The conditions after the one that held are not evaluated either.
+
+### Local labels
+
+A label whose name starts with `@` belongs to the nearest label above it that is not local. That label is its scope, and the name can be used again under the next one:
+
+```
+clear:  ldx #0
+@loop:  sta $0400,x
+        inx
+        bne @loop       ; the @loop of clear
+        rts
+copy:   ldy #0
+@loop:  lda ($fb),y
+        sta ($fd),y
+        iny
+        bne @loop       ; the @loop of copy
+        rts
+```
+
+- A local label is entered in the symbol table as `scope@name` (`clear@loop`), and that name reaches it from another scope. Diagnostics use it too.
+- Only a label opens a scope; an equate does not. A label that a macro or an included file defines opens one like any other.
+- An equate cannot be local.
+- A macro parameter does not replace the name of a local label in the macro body. An `@name` passed as an argument is looked up where the body uses it.
 
 ### Includes
 
@@ -159,7 +185,7 @@ SCREEN = $0400
 
 A macro is called by its name, followed by comma-separated arguments. A comma inside parentheses or inside a string does not separate arguments; every other comma does, so `m ($12),y` passes two arguments. An argument may be empty (`m , 2`), and a parameter without an argument is replaced by nothing.
 
-Each argument replaces its parameter wherever the parameter stands in the body as a whole identifier. Strings, character literals, numbers (`$a`, `0xa`) and directive names are left alone. Macro bodies may contain labels, conditionals, includes and other macro calls.
+Each argument replaces its parameter wherever the parameter stands in the body as a whole identifier. Strings, character literals, numbers (`$a`, `0xa`), directive names and local labels (`@name`) are left alone. Macro bodies may contain labels, conditionals, includes and other macro calls.
 
 ### What is evaluated when
 
@@ -172,7 +198,7 @@ Everything else (operands, data values, `.org`, `.ds`) can use labels. `.org` an
 These hold whatever the source contains:
 
 - The location counter cannot pass `$10000`, and a program cannot emit more than 64K bytes.
-- A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes, and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line.
+- A source amounts to at most 1,000,000 lines and 32 MiB of text. That counts its own lines, the lines of every file it includes, and every line a repeat or a macro produces. Each repeat iteration, macro call and include counts as at least one line, and each use of a local label counts the length of its scope's name.
 - Conditionals, repeats, macro calls and includes nest at most 64 deep in total; macro calls at most 32 and includes at most 16 among them.
 - Parentheses and unary operators in an expression nest at most 64 deep.
 - The source file itself, and each file read by `.include`, is read up to the 32 MiB budget and no further; `.incbin` reads at most 64K.
@@ -181,11 +207,9 @@ Within these limits the assembler needs less than a gigabyte of memory and a few
 
 ### Not supported
 
-- Low-byte and high-byte operators (`<expr`, `>expr`). Use `expr & $ff` and `expr >> 8`.
 - The character literals `';'` and `','`, which the comment and argument splitting take for a comment and a separator, and `'"'` in a line that also has a comment or a string. Use the numeric code.
 - Escapes in strings, and strings containing `"`.
-- Local or anonymous labels.
-- `.elseif`.
+- Anonymous labels (`:`, `:+`, `:-`) and comparison operators.
 
 ## Disassembler (mos65xx-disasm)
 
@@ -207,11 +231,14 @@ The input is read as raw bytes, from a file or stdin (`-`). An empty input is an
 
 Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
+`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. It refuses to replace the image or a symbol file it reads.
+
 ### Options
 
 | Option | Description |
 |--------|-------------|
 | `input` | Binary image to disassemble; `-` reads stdin |
+| `-o, --output FILE` | Output file; default and `-`: stdout |
 | `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`) |
 | `-c, --cpu NAME` | CPU level (default `6502`) |
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
@@ -244,7 +271,7 @@ A name has to be a symbol name the assembler accepts (so neither `a` nor `equ`),
 
 A name is used for the line at its address and for the relative branches to it (`Bxx`, `BRA`, `BBRn`, `BBSn`). The operands of `jmp`, `jsr` and data instructions keep their numeric address. A name that falls on no line, because its address lies outside the image or inside an instruction, is listed at the top as `name = $address`; in `--source` mode that line is the equate that lets references to it assemble. A generated label never takes a name that is given.
 
-`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values are written as comments, so the file can be passed to `--symbols` as it is.
+`mos65xx-asm --sym` writes this format: one `name = $address` line per symbol whose value is a 16-bit address. Equates with other values and local labels are written as comments, so the file can be passed to `--symbols` as it is. The symbol table is written before the image, so a run that cannot write it leaves no image behind.
 
 ## Library Usage
 
