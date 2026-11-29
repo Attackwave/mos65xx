@@ -25,5 +25,6 @@ any public disclosure.
 
 Note that `.include` and `.incbin` read the files a source names. Assembling
 a source from an untrusted origin therefore gives it read access to whatever
-the assembler process can read; that is how these directives work, not a
-vulnerability.
+regular file the assembler process can read; that is how these directives
+work, not a vulnerability. A program that embeds the assembler can switch
+them off (`Assembler::file_access`).

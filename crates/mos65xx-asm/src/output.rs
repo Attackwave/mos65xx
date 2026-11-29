@@ -8,7 +8,8 @@
 //!
 //! The 65xx space is 16-bit, so the record formats use 16-bit address
 //! records only, and every address is validated to fit before encoding.
-//! Two runs that overlap are an error in every format.
+//! Two runs that overlap are an error in every format. Every record ends
+//! with a line feed, the last one included.
 
 use crate::assembler::Run;
 
@@ -43,6 +44,10 @@ fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     sorted.sort_by_key(|&(pc, _)| pc);
     let mut blocks: Vec<(u32, Vec<u8>)> = Vec::new();
     for (pc, bytes) in sorted {
+        if u64::from(pc) + bytes.len() as u64 > 0x1_0000 {
+            return Err(format!("bytes at ${pc:04X} do not fit in 16 bits"));
+        }
+        // Both ends fit 16 bits from here on, so the sums cannot overflow.
         if let Some((start, last)) = blocks.last_mut() {
             let last_end = *start + last.len() as u32;
             if pc < last_end {
@@ -57,11 +62,6 @@ fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
         }
         blocks.push((pc, bytes.to_vec()));
     }
-    for (pc, bytes) in &blocks {
-        if *pc as usize + bytes.len() > 0x10000 {
-            return Err(format!("bytes at ${pc:04X} do not fit in 16 bits"));
-        }
-    }
     Ok(blocks)
 }
 
@@ -70,50 +70,39 @@ fn merged_blocks(runs: &[Run]) -> Result<Vec<(u32, Vec<u8>)>, String> {
 /// record with the program start address.
 pub fn generate_srecord(runs: &[Run], name: &str, start: u32) -> Result<String, String> {
     let blocks = merged_blocks(runs)?;
-    let name_bytes = &name.as_bytes()[..name.len().min(252)];
-    let mut data = vec![0u8, 0];
-    data.extend_from_slice(name_bytes);
-    let count = (data.len() + 1) as u8;
-    let mut out = format!("S0{:02X}", count);
-    for b in &data {
-        out.push_str(&format!("{b:02X}"));
-    }
-    out.push_str(&format!("{:02X}", srec_checksum(count, &data)));
+    let start = u16::try_from(start)
+        .map_err(|_| format!("start address ${start:04X} does not fit in 16 bits"))?;
+
+    let mut header = vec![0u8, 0];
+    header.extend_from_slice(&name.as_bytes()[..name.len().min(252)]);
+    let mut out = srec_record('0', &header);
 
     const MAX_DATA_PER_RECORD: usize = 32;
     for (pc, bytes) in &blocks {
         for (i, chunk) in bytes.chunks(MAX_DATA_PER_RECORD).enumerate() {
-            let addr = pc + (i * MAX_DATA_PER_RECORD) as u32;
-            out.push('\n');
-            out.push_str(&encode_s1(addr, chunk));
+            let addr = (pc + (i * MAX_DATA_PER_RECORD) as u32) as u16;
+            let mut payload = addr.to_be_bytes().to_vec();
+            payload.extend_from_slice(chunk);
+            out.push_str(&srec_record('1', &payload));
         }
     }
-
-    // S9: 2-byte address + checksum, address width fixed by the record type.
-    let addr = [(start >> 8) as u8, start as u8];
-    let count = 3u8;
-    out.push('\n');
-    out.push_str(&format!("S9{count:02X}{:02X}{:02X}", addr[0], addr[1]));
-    out.push_str(&format!("{:02X}", srec_checksum(count, &addr)));
+    out.push_str(&srec_record('9', &start.to_be_bytes()));
     Ok(out)
 }
 
-fn encode_s1(addr: u32, data: &[u8]) -> String {
-    let count = (2 + data.len() + 1) as u8;
-    let mut record = format!("S1{count:02X}{addr:04X}");
-    for b in data {
+/// One record line: type, byte count, payload (address and data) and
+/// checksum. The count covers the payload and the checksum byte. The
+/// checksum is the one's complement of the low byte of the sum of count
+/// and payload, so all the bytes of a record add up to `$FF`.
+fn srec_record(kind: char, payload: &[u8]) -> String {
+    let count = (payload.len() + 1) as u8;
+    let sum = payload.iter().fold(count, |sum, b| sum.wrapping_add(*b));
+    let mut record = format!("S{kind}{count:02X}");
+    for b in payload {
         record.push_str(&format!("{b:02X}"));
     }
-    let mut payload = vec![(addr >> 8) as u8, addr as u8];
-    payload.extend_from_slice(data);
-    record.push_str(&format!("{:02X}", srec_checksum(count, &payload)));
+    record.push_str(&format!("{:02X}\n", !sum));
     record
-}
-
-/// Two's-complement checksum over the count byte and all payload bytes.
-fn srec_checksum(count: u8, bytes: &[u8]) -> u8 {
-    let sum: u32 = bytes.iter().map(|b| *b as u32).sum::<u32>() + count as u32;
-    ((!sum + 1) & 0xFF) as u8
 }
 
 /// Intel Hex: type-00 data records of at most 16 bytes, followed by the
@@ -126,62 +115,62 @@ pub fn generate_intel_hex(runs: &[Run]) -> Result<String, String> {
     for (pc, bytes) in &blocks {
         for (i, chunk) in bytes.chunks(MAX_DATA_PER_RECORD).enumerate() {
             let addr = (pc + (i * MAX_DATA_PER_RECORD) as u32) as u16;
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&encode_hex_data(addr, chunk));
+            out.push_str(&hex_record(addr, 0x00, chunk));
         }
     }
-    out.push('\n');
-    out.push_str(":00000001FF");
+    out.push_str(&hex_record(0, 0x01, &[]));
     Ok(out)
 }
 
-fn encode_hex_data(addr: u16, data: &[u8]) -> String {
-    let count = data.len() as u8;
-    let mut record = format!(":{count:02X}{addr:04X}00");
-    for b in data {
+/// One record line: byte count, address, record type, data and checksum.
+/// The checksum is the two's complement of the low byte of the sum of all
+/// the other bytes, so all the bytes of a record add up to zero.
+fn hex_record(addr: u16, kind: u8, data: &[u8]) -> String {
+    let mut bytes = vec![data.len() as u8];
+    bytes.extend_from_slice(&addr.to_be_bytes());
+    bytes.push(kind);
+    bytes.extend_from_slice(data);
+    let sum = bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
+    bytes.push(sum.wrapping_neg());
+    let mut record = String::from(":");
+    for b in &bytes {
         record.push_str(&format!("{b:02X}"));
     }
-    record.push_str(&format!("{:02X}", hex_checksum(count, addr, 0x00, data)));
+    record.push('\n');
     record
-}
-
-fn hex_checksum(count: u8, addr: u16, rec_type: u8, data: &[u8]) -> u8 {
-    let sum: u32 = data.iter().map(|b| *b as u32).sum::<u32>()
-        + count as u32
-        + (addr >> 8) as u32
-        + (addr as u32 & 0xFF)
-        + rec_type as u32;
-    ((!sum + 1) & 0xFF) as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(pc: u32, bytes: &[u8]) -> Run {
+        Run {
+            pc,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    /// Two adjacent runs, then a gap up to `$10`.
     fn runs() -> Vec<Run> {
         vec![
-            Run {
-                pc: 0x00,
-                bytes: vec![0xA9, 0x12],
-                file: "t.s".into(),
-                line: 1,
-            },
-            Run {
-                pc: 0x02,
-                bytes: vec![0xEA],
-                file: "t.s".into(),
-                line: 2,
-            },
-            // Gap 0x03..0x10: filled in the binary, absent from records.
-            Run {
-                pc: 0x10,
-                bytes: vec![0x00],
-                file: "t.s".into(),
-                line: 3,
-            },
+            at(0x00, &[0xA9, 0x12]),
+            at(0x02, &[0xEA]),
+            at(0x10, &[0x00]),
         ]
+    }
+
+    /// The bytes of every record of a file, lines without their prefix.
+    fn record_bytes(text: &str, prefix: usize) -> Vec<Vec<u8>> {
+        assert!(text.ends_with('\n'), "last record is not terminated");
+        text.lines()
+            .map(|l| {
+                (prefix..l.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap())
+                    .collect()
+            })
+            .collect()
     }
 
     #[test]
@@ -194,21 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn binary_detects_overlap() {
-        let rs = vec![
-            Run {
-                pc: 0,
-                bytes: vec![0, 0, 0],
-                file: "t".into(),
-                line: 1,
-            },
-            Run {
-                pc: 2,
-                bytes: vec![0],
-                file: "t".into(),
-                line: 2,
-            },
-        ];
+    fn overlap_is_an_error_in_every_format() {
+        let rs = vec![at(0, &[0, 0, 0]), at(2, &[0])];
         assert!(generate_binary(&rs).is_err());
         assert!(generate_srecord(&rs, "t", 0).is_err());
         assert!(generate_intel_hex(&rs).is_err());
@@ -216,55 +192,82 @@ mod tests {
 
     #[test]
     fn binary_spans_the_emitted_bytes() {
-        let at = |pc: u32, bytes: &[u8]| Run {
-            pc,
-            bytes: bytes.to_vec(),
-            file: "t".into(),
-            line: 1,
-        };
         // Source order is not address order, and the image does not start
         // at address zero.
         let rs = vec![at(0xC004, &[4, 5]), at(0xC000, &[1]), at(0xC001, &[2])];
         assert_eq!(generate_binary(&rs).unwrap(), [1, 2, 0xFF, 0xFF, 4, 5]);
         assert_eq!(generate_binary(&[]).unwrap(), Vec::<u8>::new());
-        assert!(generate_binary(&[at(0xFFFF, &[1, 2])]).is_err());
         assert_eq!(generate_binary(&[at(0xFFFF, &[1])]).unwrap(), [1]);
     }
 
     #[test]
-    fn srecord_shape() {
-        let s = generate_srecord(&runs(), "mos", 0).unwrap();
-        let lines: Vec<&str> = s.lines().collect();
-        assert!(lines[0].starts_with("S0"));
-        assert!(lines[0].contains("6D6F73")); // "mos"
-        // The runs at 0x00 and 0x02 are consecutive: one record of 3 bytes.
-        assert!(lines[1].starts_with("S1060000"));
-        assert!(lines[2].starts_with("S1040010"));
-        assert!(lines[3].starts_with("S9030000"));
-        // Every record: sum of all bytes (incl. count) is 0 mod 256.
-        for l in &lines {
-            let hex = &l[2..];
-            let sum: u8 = (0..hex.len()).step_by(2).fold(0u8, |a, i| {
-                a.wrapping_add(u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            });
-            assert_eq!(sum, 0, "bad checksum in {l}");
+    fn addresses_beyond_16_bits_are_errors() {
+        for rs in [
+            vec![at(0xFFFF, &[1, 2])],
+            vec![at(0x1_0000, &[1])],
+            vec![at(u32::MAX, &[1, 2]), at(u32::MAX, &[3])],
+        ] {
+            assert!(generate_binary(&rs).is_err());
+            assert!(generate_srecord(&rs, "t", 0).is_err());
+            assert!(generate_intel_hex(&rs).is_err());
         }
+        assert!(generate_srecord(&runs(), "t", 0x1_0000).is_err());
     }
 
     #[test]
-    fn intel_hex_shape() {
+    fn srecord() {
+        // Reference: a header named "HDR", six bytes at $C000, start $C000.
+        let rs = [at(0xC000, &[0xA9, 0x12, 0x8D, 0x00, 0x02, 0x60])];
+        assert_eq!(
+            generate_srecord(&rs, "HDR", 0xC000).unwrap(),
+            "S00600004844521B\nS109C000A9128D0002608C\nS903C0003C\n"
+        );
+        // The canonical empty terminator.
+        assert!(
+            generate_srecord(&[], "", 0)
+                .unwrap()
+                .ends_with("S9030000FC\n")
+        );
+
+        let s = generate_srecord(&runs(), "mos", 0).unwrap();
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[0].starts_with("S0060000") && lines[0].contains("6D6F73"));
+        // The runs at 0x00 and 0x02 are adjacent: one record of 3 bytes.
+        assert!(lines[1].starts_with("S1060000A912EA"));
+        assert!(lines[2].starts_with("S104001000"));
+        assert_eq!(lines.len(), 4);
+        for record in record_bytes(&s, 2) {
+            // Count byte, then that many bytes; all of them sum to $FF.
+            assert_eq!(usize::from(record[0]), record.len() - 1);
+            assert_eq!(record.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0xFF);
+        }
+        // 33 bytes: a full record of 32 and one more.
+        let long = generate_srecord(&[at(0x100, &[0x55; 33])], "", 0).unwrap();
+        let lines: Vec<&str> = long.lines().collect();
+        assert!(lines[1].starts_with("S1230100") && lines[2].starts_with("S104012055"));
+    }
+
+    #[test]
+    fn intel_hex() {
+        let rs = [at(0xC000, &[0xA9, 0x01, 0x60])];
+        assert_eq!(
+            generate_intel_hex(&rs).unwrap(),
+            ":03C00000A9016033\n:00000001FF\n"
+        );
+        assert_eq!(generate_intel_hex(&[]).unwrap(), ":00000001FF\n");
+
         let h = generate_intel_hex(&runs()).unwrap();
         let lines: Vec<&str> = h.lines().collect();
-        // The runs at 0x00 and 0x02 are consecutive: one record of 3 bytes.
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with(":03000000"));
-        assert!(lines[2] == ":00000001FF");
-        for l in lines.iter().take(2) {
-            let hex = &l[1..];
-            let sum: u8 = (0..hex.len()).step_by(2).fold(0u8, |a, i| {
-                a.wrapping_add(u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            });
-            assert_eq!(sum, 0, "bad checksum in {l}");
+        assert!(lines[0].starts_with(":03000000A912EA"));
+        assert!(lines[1].starts_with(":0100100000"));
+        for record in record_bytes(&h, 1) {
+            assert_eq!(usize::from(record[0]), record.len() - 5);
+            assert_eq!(record.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
         }
+        // 17 bytes: a full record of 16 and one more.
+        let long = generate_intel_hex(&[at(0x100, &[0x55; 17])]).unwrap();
+        let lines: Vec<&str> = long.lines().collect();
+        assert!(lines[0].starts_with(":10010000") && lines[1].starts_with(":0101100055"));
     }
 }

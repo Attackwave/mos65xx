@@ -20,6 +20,8 @@
 //! The location counter may not pass `$10000`, and a program may not emit
 //! more bytes than the address space holds. Both are checked statement by
 //! statement, which also bounds the memory a hostile source can claim.
+//! Writing to an address twice is an error, reported at the statement that
+//! writes it the second time.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -28,7 +30,9 @@ use std::path::{Path, PathBuf};
 use mos65xx_core::cpu::Cpu;
 use mos65xx_core::errors::Diagnostic;
 
-use crate::directives::{DataItem, MAX_ERRORS, Stmt, StmtKind, TOO_MANY_ERRORS, preprocess};
+use crate::directives::{
+    DataItem, MAX_ERRORS, PROGRAM_TOO_LARGE, Stmt, StmtKind, TOO_MANY_ERRORS, preprocess,
+};
 use crate::encoder::{Plan, SymResolver, encode_instruction, plan_instruction};
 use crate::expr::{Lookup, eval_expr};
 
@@ -47,17 +51,13 @@ impl std::error::Error for AssemblyFailed {}
 
 /// Size of the 65xx address space; also the upper bound of the location
 /// counter (one past the last address).
-const ADDRESS_SPACE: i64 = 0x1_0000;
+const ADDRESS_SPACE: i64 = crate::directives::ADDRESS_SPACE as i64;
 
-/// One emitted span of consecutive bytes at `pc`.
+/// One emitted span of consecutive bytes at `pc`; never empty.
 #[derive(Debug, Clone)]
 pub struct Run {
     pub pc: u32,
     pub bytes: Vec<u8>,
-    /// File the bytes came from (for diagnostics).
-    pub file: String,
-    /// 1-based line in `file`.
-    pub line: usize,
 }
 
 /// The result of one `assemble()` call.
@@ -86,6 +86,10 @@ pub struct Assembler {
     pub include_paths: Vec<PathBuf>,
     /// Directory resolved against for `.incbin` (the main file's dir).
     pub source_root: Option<PathBuf>,
+    /// Whether `.include` and `.incbin` may read files. Turn it off to
+    /// assemble a source that must not reach the file system; both
+    /// directives are then errors.
+    pub file_access: bool,
     /// Diagnostics accumulated by the last `assemble()` call.
     pub diags: Vec<Diagnostic>,
     /// Result of the last `assemble()` call; empty unless it succeeded.
@@ -95,8 +99,8 @@ pub struct Assembler {
 /// The planned form of one statement, enough to re-walk it in pass 2.
 enum Item<'a> {
     Ins(&'a Stmt, Plan),
-    /// Data, encoded in pass 2.
-    Data(&'a Stmt),
+    /// Data of this many bytes, encoded in pass 2.
+    Data(&'a Stmt, usize),
     /// A reservation of this many bytes.
     Reserve(&'a Stmt, usize),
     /// An included binary, read in pass 1.
@@ -112,6 +116,7 @@ impl Assembler {
             origin,
             include_paths: Vec::new(),
             source_root: None,
+            file_access: true,
             diags: Vec::new(),
             result: Assembled::default(),
         }
@@ -125,8 +130,14 @@ impl Assembler {
         self.result = Assembled::default();
         let diags = &mut self.diags;
 
-        let (stmts, equ) = preprocess(source, main_name, &self.include_paths, diags)
-            .map_err(|()| AssemblyFailed)?;
+        let (stmts, equ) = preprocess(
+            source,
+            main_name,
+            &self.include_paths,
+            self.file_access,
+            diags,
+        )
+        .map_err(|()| AssemblyFailed)?;
 
         // Equates are defined at parse time; labels settle in pass 1.
         let mut symbols: HashMap<String, i64> = equ;
@@ -139,7 +150,7 @@ impl Assembler {
         // ---- Pass 1: layout ------------------------------------------
         for s in &stmts {
             let mut fail = |message: String| {
-                diags.push(Diagnostic::error(message, &s.file, s.line));
+                diags.push(s.error(message));
                 errors += 1;
             };
             // Each arm yields the number of bytes the statement emits.
@@ -159,7 +170,9 @@ impl Assembler {
                 }
                 StmtKind::Org(text) => {
                     match eval_at(text, pc, &symbols) {
-                        Ok(v) if (0..ADDRESS_SPACE).contains(&v) => {
+                        // `$10000`, one past the last address, is where the
+                        // counter stands after a byte at `$FFFF`.
+                        Ok(v) if (0..=ADDRESS_SPACE).contains(&v) => {
                             pc = v;
                             items.push(Item::Org(v as u32));
                         }
@@ -168,9 +181,9 @@ impl Assembler {
                     }
                     0
                 }
-                StmtKind::Ins { mnemonic, ops } => {
-                    let mut res = SymResolver::new(&symbols, true, pc as u32);
-                    match plan_instruction(cpu, mnemonic, ops, &mut res) {
+                StmtKind::Ins { mnemonic, operands } => {
+                    let res = SymResolver::new(&symbols, true, pc as u32);
+                    match plan_instruction(cpu, mnemonic, operands, &res) {
                         Ok(plan) => {
                             items.push(Item::Ins(s, plan));
                             i64::from(plan.len)
@@ -182,8 +195,9 @@ impl Assembler {
                     }
                 }
                 StmtKind::Data { size, items: its } => {
-                    items.push(Item::Data(s));
-                    data_len(*size, its)
+                    let len = data_len(*size, its);
+                    items.push(Item::Data(s, len as usize));
+                    len
                 }
                 // The size is layout: it must be settled now.
                 StmtKind::Reserve { count, .. } => match eval_at(count, pc, &symbols) {
@@ -202,7 +216,7 @@ impl Assembler {
                 },
                 StmtKind::IncBin(path) => {
                     let p = resolve_bin_path(path, &self.source_root);
-                    match read_bounded(&p) {
+                    match read_bounded(&p, self.file_access) {
                         Ok(bytes) => {
                             let n = bytes.len() as i64;
                             items.push(Item::IncBin(s, bytes));
@@ -222,7 +236,7 @@ impl Assembler {
                 return Err(AssemblyFailed);
             }
             if emitted > ADDRESS_SPACE {
-                fail("the program emits more than 64K bytes".to_string());
+                fail(PROGRAM_TOO_LARGE.to_string());
                 return Err(AssemblyFailed);
             }
             if errors >= MAX_ERRORS {
@@ -237,43 +251,67 @@ impl Assembler {
 
         // ---- Pass 2: encode ------------------------------------------
         let mut runs: Vec<Run> = Vec::new();
+        let mut written = vec![false; ADDRESS_SPACE as usize];
         let mut pc = self.origin;
         let mut instruction_count = 0usize;
+        let mut errors = 0usize;
 
         for item in &items {
-            let (s, bytes) = match item {
+            // The length comes from pass 1, so that the statements after a
+            // failed one keep their addresses and their own diagnostics.
+            let (s, len, bytes) = match item {
                 Item::Org(v) => {
                     pc = *v;
                     continue;
                 }
                 Item::Ins(s, plan) => {
-                    let StmtKind::Ins { mnemonic, ops } = &s.kind else {
+                    let StmtKind::Ins { mnemonic, operands } = &s.kind else {
                         unreachable!("Item::Ins without an instruction")
                     };
                     instruction_count += 1;
-                    let mut res = SymResolver::new(&symbols, false, pc);
-                    (*s, encode_instruction(mnemonic, plan, ops, pc, &mut res))
+                    let res = SymResolver::new(&symbols, false, pc);
+                    let bytes = encode_instruction(mnemonic, plan, operands, pc, &res);
+                    (*s, usize::from(plan.len), bytes)
                 }
-                Item::Data(s) => (*s, encode_data(s, &symbols, pc)),
-                Item::Reserve(s, n) => (*s, encode_fill(s, *n, &symbols, pc)),
-                Item::IncBin(s, bytes) => (*s, Ok(bytes.clone())),
+                Item::Data(s, len) => (*s, *len, encode_data(s, &symbols, pc)),
+                Item::Reserve(s, len) => (*s, *len, encode_fill(s, *len, &symbols, pc)),
+                Item::IncBin(s, bytes) => (*s, bytes.len(), Ok(bytes.clone())),
             };
-            match bytes {
+            let start = pc as usize;
+            pc += len as u32;
+            let result =
+                bytes.and_then(
+                    |bytes| match written[start..start + len].iter().position(|w| *w) {
+                        Some(at) => Err(format!(
+                            "address ${:04X} is written a second time",
+                            start + at
+                        )),
+                        None => Ok(bytes),
+                    },
+                );
+            match result {
                 Ok(bytes) => {
-                    let len = bytes.len() as u32;
-                    runs.push(Run {
-                        pc,
-                        bytes,
-                        file: s.file.clone(),
-                        line: s.line,
-                    });
-                    pc += len;
+                    debug_assert_eq!(bytes.len(), len);
+                    written[start..start + len].fill(true);
+                    if !bytes.is_empty() {
+                        runs.push(Run {
+                            pc: start as u32,
+                            bytes,
+                        });
+                    }
                 }
                 Err(e) => {
-                    diags.push(Diagnostic::error(e, &s.file, s.line));
-                    return Err(AssemblyFailed);
+                    diags.push(s.error(e));
+                    errors += 1;
+                    if errors >= MAX_ERRORS {
+                        diags.push(Diagnostic::error(TOO_MANY_ERRORS, &s.file, s.line));
+                        break;
+                    }
                 }
             }
+        }
+        if errors > 0 {
+            return Err(AssemblyFailed);
         }
 
         self.result = Assembled {
@@ -317,8 +355,15 @@ fn resolve_bin_path(path: &str, source_root: &Option<PathBuf>) -> PathBuf {
 }
 
 /// Read a file that has to fit the address space, without ever holding
-/// more than that in memory (the path may name an endless device).
-fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+/// more than that in memory. Only a regular file qualifies: a pipe or a
+/// device could block or never end.
+fn read_bounded(path: &Path, file_access: bool) -> Result<Vec<u8>, String> {
+    if !file_access {
+        return Err("file access is disabled".to_string());
+    }
+    if !path.is_file() {
+        return Err("not a readable regular file".to_string());
+    }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.take(ADDRESS_SPACE as u64 + 1)
@@ -442,7 +487,7 @@ mod tests {
 
     #[test]
     fn duplicate_label_is_an_error() {
-        let e = errors_of("a:\n    nop\na:\n    nop\n");
+        let e = errors_of("again:\n    nop\nagain:\n    nop\n");
         assert!(e[0].contains("already defined"), "{e:?}");
     }
 
@@ -450,8 +495,14 @@ mod tests {
     fn address_space_is_bounded() {
         let e = errors_of(".org $ffff\n    nop\n    nop\n");
         assert!(e[0].contains("location counter"), "{e:?}");
-        let e = errors_of(".org $10000\n");
+        let e = errors_of(".org $10001\n");
         assert!(e[0].contains("out of range"), "{e:?}");
+        // One past the last address is where the counter may stand...
+        let (_, r) = assemble(Cpu::M6502, ".org $ffff\n    nop\n.org *\nend:\n");
+        assert_eq!(r.symbols["end"], 0x10000);
+        // ...but nothing can be put there.
+        let e = errors_of(".org $10000\n    nop\n");
+        assert!(e[0].contains("location counter"), "{e:?}");
         // The last address is usable.
         let (_, r) = assemble(Cpu::M6502, ".org $ffff\n    nop\n");
         assert_eq!(r.final_pc, 0x10000);
@@ -484,6 +535,60 @@ mod tests {
         let e = errors_of(".rept 100000\nagain:\n.endr\n");
         assert_eq!(e.len(), MAX_ERRORS + 1);
         assert_eq!(e[MAX_ERRORS], TOO_MANY_ERRORS);
+    }
+
+    #[test]
+    fn writing_an_address_twice_is_located() {
+        let mut a = Assembler::new(Cpu::M6502, 0);
+        a.assemble("t.s", ".org $10\n    .byte 1,2,3\n.org $11\n    nop\n")
+            .unwrap_err();
+        assert_eq!(
+            a.diags[0].to_string(),
+            "t.s:4: error: address $0011 is written a second time"
+        );
+        // A reservation of nothing writes nothing.
+        let (_, r) = assemble(Cpu::M6502, "    nop\n.org 0\n    .ds 0\n");
+        assert_eq!(r.runs.len(), 1);
+    }
+
+    #[test]
+    fn pass_two_reports_every_error() {
+        let e = errors_of("    lda nope1\n    lda #300\n    .byte 256\nl:  jmp l\n");
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[0].contains("nope1") && e[1].contains("300") && e[2].contains("256"));
+    }
+
+    #[test]
+    fn file_access_can_be_switched_off() {
+        let mut a = Assembler::new(Cpu::M6502, 0);
+        a.file_access = false;
+        for src in ["    .incbin \"Cargo.toml\"\n", ".include \"Cargo.toml\"\n"] {
+            a.assemble("t.s", src).unwrap_err();
+            assert!(a.diags[0].message.contains("file access is disabled"));
+        }
+        // A macro cannot smuggle the directive past the switch.
+        for call in ["m .incbin", "m .include"] {
+            let src = format!(".macro m d\n    d \"Cargo.toml\"\n.endmacro\n    {call}\n");
+            a.assemble("t.s", &src).unwrap_err();
+            assert!(
+                a.diags[0].message.contains("file access is disabled"),
+                "{call}: {:?}",
+                a.diags
+            );
+        }
+    }
+
+    #[test]
+    fn errors_name_the_macro_they_come_from() {
+        let src = ".macro inner v\n    lda v\n.endmacro\n.macro outer\n    inner nope\n    .byte 256\n.endmacro\n    outer\n    lda nope\n";
+        let e = errors_of(src);
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(
+            e[0].ends_with("undefined symbol `nope` (in macro `inner`)"),
+            "{e:?}"
+        );
+        assert!(e[1].ends_with("256 (in macro `outer`)"), "{e:?}");
+        assert!(e[2].ends_with("undefined symbol `nope`"), "{e:?}");
     }
 
     #[test]

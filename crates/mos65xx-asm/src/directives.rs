@@ -1,31 +1,42 @@
-//! Source preprocessing: `.include` expansion, conditional assembly,
-//! macros, `.rept` loops, equates, and the parsing of each surviving line
-//! into a [`Stmt`].
+//! Source preprocessing: `.include`, conditional assembly, macros, `.rept`
+//! loops, equates, and the parsing of each surviving line into a [`Stmt`].
 //!
-//! The walk is a single pass over the include-expanded lines:
+//! A source is processed line by line, top to bottom:
 //!
 //! * `.if expr` assembles its block when `expr` is non-zero; `.ifeq`,
 //!   `.ifne`, `.ifgt`, `.iflt`, `.ifge` and `.ifle` compare `expr` with
 //!   zero; `.ifdef name` / `.ifndef name` test whether an equate exists.
-//!   `.else` switches branch, `.endif` (or `.endc`) closes the block.
+//!   `.else` switches branch, `.endif` (or `.endc`) closes the block. The
+//!   branch not taken is skipped unread: nothing in it is parsed, included
+//!   or defined.
 //! * `.macro name [p1, p2, ...]` / `.endmacro` define a macro; a line whose
 //!   first word is the macro name invokes it, with comma-separated
-//!   arguments substituted for the parameter names. Names are
-//!   case-insensitive. Expansion is recursive, bounded by
-//!   [`MAX_MACRO_DEPTH`] and [`MAX_EXPANDED_LINES`].
+//!   arguments replacing the parameter names. Names are case-insensitive.
 //! * `.rept N` / `.endr` repeats a block N times.
+//! * `.include "file"` processes another file in place, at the moment the
+//!   line is reached. A block cannot start in one file and end in another.
 //! * `name = expr` (or `name equ expr`) defines an equate.
 //!
 //! Conditions, repeat counts and equates are evaluated here, before any
 //! label has an address. They can therefore use numbers and earlier
 //! equates, but neither labels nor the location counter `*`.
+//!
+//! # Limits
+//!
+//! Source text is untrusted. The work one source can cause is bounded by
+//! [`MAX_EXPANDED_LINES`] and [`MAX_EXPANDED_BYTES`], which count every
+//! line read from a file and every line produced by a repeat or a macro,
+//! and by the nesting limits [`MAX_BLOCK_DEPTH`], [`MAX_MACRO_DEPTH`] and
+//! [`MAX_INCLUDE_DEPTH`]. Diagnostics stop at [`MAX_ERRORS`] and
+//! [`MAX_WARNINGS`].
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mos65xx_core::errors::Diagnostic;
-use mos65xx_core::operands::{Operand, parse_operand};
-use mos65xx_core::tokens::{is_ident, split_label, split_operands, strip_comment};
+use mos65xx_core::tokens::{is_ident, is_symbol_name, split_args, split_label, strip_comment};
 
 use crate::expr::{Lookup, eval_expr};
 
@@ -36,15 +47,33 @@ pub struct Stmt {
     /// 1-based line number in `file`.
     pub line: usize,
     /// File the line came from (includes carry their own names).
-    pub file: String,
+    pub file: Arc<str>,
+    /// The macro whose expansion produced the statement (the innermost
+    /// one), in which case `line` is the line of the call.
+    pub in_macro: Option<Arc<str>>,
+}
+
+impl Stmt {
+    /// An error at this statement, naming the macro it came from.
+    pub fn error(&self, message: impl Into<String>) -> Diagnostic {
+        let mut message = message.into();
+        if let Some(name) = &self.in_macro {
+            message.push_str(&in_macro(name));
+        }
+        Diagnostic::error(message, &self.file, self.line)
+    }
+}
+
+fn in_macro(name: &str) -> String {
+    format!(" (in macro `{name}`)")
 }
 
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     /// `name:` at the start of a line.
     Label(String),
-    /// An instruction: lowercase mnemonic plus operands as written.
-    Ins { mnemonic: String, ops: Vec<Operand> },
+    /// An instruction: lowercase mnemonic plus its operand text.
+    Ins { mnemonic: String, operands: String },
     /// `.org expr` (or `* = expr`).
     Org(String),
     /// `.setcpu "65C02"`.
@@ -69,53 +98,144 @@ pub enum DataItem {
 pub const MAX_MACRO_DEPTH: usize = 32;
 /// Nesting limit for `.include`.
 pub const MAX_INCLUDE_DEPTH: usize = 16;
-/// Upper bound on the lines produced by includes, macros and `.rept`
-/// together, so that no source can expand without limit.
+/// Nesting limit for conditionals, repeats, macro calls and includes
+/// taken together. Processing is recursive, so this bounds the stack.
+pub const MAX_BLOCK_DEPTH: usize = 64;
+/// Upper bound on the lines a source may amount to: its own lines, the
+/// lines of every file it includes, and every line a repeat or a macro
+/// produces. Each repeat iteration, macro call and include counts as at
+/// least one line, so none of them is free.
 pub const MAX_EXPANDED_LINES: usize = 1_000_000;
+/// Upper bound on the text those lines may amount to, in bytes.
+pub const MAX_EXPANDED_BYTES: usize = 32 << 20;
 /// Errors reported before the run gives up. A source that is wrong in a
 /// loop would otherwise produce a diagnostic per expanded line.
 pub const MAX_ERRORS: usize = 100;
-
+/// Warnings reported before further ones are dropped.
+pub const MAX_WARNINGS: usize = 100;
+/// Size of the 65xx address space, and so of the largest program.
+pub const ADDRESS_SPACE: usize = 0x1_0000;
+/// Diagnostic for a program that cannot fit the address space.
+pub const PROGRAM_TOO_LARGE: &str = "the program emits more than 64K bytes";
 /// Final diagnostic of a run that hit [`MAX_ERRORS`].
 pub const TOO_MANY_ERRORS: &str = "too many errors, giving up";
 
-/// One source line: where it came from and its comment-free text.
-#[derive(Clone)]
+/// One source line: where it came from and its comment-free, trimmed,
+/// non-empty text.
 struct Line {
-    file: String,
+    file: Arc<str>,
     no: usize,
     text: String,
+    /// Offset in `text` of the statement that follows the label.
+    stmt_at: usize,
+    /// Lowercased first word of the statement: its directive or mnemonic.
+    word: String,
+}
+
+impl Line {
+    fn new(file: &Arc<str>, no: usize, raw: &str) -> Option<Line> {
+        let text = strip_comment(raw).trim();
+        if text.is_empty() {
+            return None;
+        }
+        let (_, stmt) = split_label(text);
+        Some(Line {
+            file: Arc::clone(file),
+            no,
+            text: text.to_string(),
+            stmt_at: text.len() - stmt.len(),
+            word: first_word(stmt).to_ascii_lowercase(),
+        })
+    }
+
+    fn label(&self) -> Option<&str> {
+        split_label(&self.text).0
+    }
+
+    /// The line without its label.
+    fn stmt(&self) -> &str {
+        &self.text[self.stmt_at..]
+    }
+
+    /// The statement without its first word.
+    fn args(&self) -> &str {
+        self.stmt()[first_word(self.stmt()).len()..].trim()
+    }
+}
+
+/// Split a source file into lines. A leading byte-order mark is not text.
+fn lines_of(source: &str, file: &Arc<str>) -> Vec<Line> {
+    source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .lines()
+        .enumerate()
+        .filter_map(|(i, raw)| Line::new(file, i + 1, raw))
+        .collect()
 }
 
 struct Macro {
-    params: Vec<String>,
+    /// Parameter names with their positions. A map, so that neither a call
+    /// nor the substitution of a body word depends on how many there are.
+    params: HashMap<String, usize>,
+    /// Body lines as written (comment-free), labels included.
     body: Vec<String>,
 }
 
-struct Ctx {
+struct Ctx<'a> {
+    include_paths: &'a [PathBuf],
+    file_access: bool,
     macros: HashMap<String, Macro>,
     equ: HashMap<String, i64>,
+    /// Lines of the files included so far, by including file and name as
+    /// written, so that an include in a loop reads its file once.
+    includes: HashMap<(Arc<str>, String), Arc<[Line]>>,
     diags: Vec<Diagnostic>,
     errors: usize,
-    depth: usize,
-    expanded: usize,
+    warnings: usize,
+    /// Lines and bytes charged against the expansion budget.
+    lines: usize,
+    bytes: usize,
+    exhausted: bool,
+    /// Bytes the statements so far emit at the very least.
+    emitted: usize,
+    blocks: usize,
+    include_depth: usize,
+    /// Names of the macros being expanded, innermost last.
+    expanding: Vec<String>,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     fn error(&mut self, msg: impl Into<String>, at: &Line) {
         self.errors += 1;
-        if self.errors <= MAX_ERRORS {
-            self.diags.push(Diagnostic::error(msg, &at.file, at.no));
+        if self.errors > MAX_ERRORS {
+            return;
         }
+        let mut msg = msg.into();
+        if let Some(name) = self.expanding.last() {
+            msg.push_str(&in_macro(name));
+        }
+        self.diags.push(Diagnostic::error(msg, &at.file, at.no));
         if self.errors == MAX_ERRORS {
             self.diags
                 .push(Diagnostic::error(TOO_MANY_ERRORS, &at.file, at.no));
         }
     }
 
-    /// Whether the error limit is reached and processing should stop.
+    fn warning(&mut self, msg: &str, at: &Line) {
+        self.warnings += 1;
+        let msg = match self.warnings.cmp(&MAX_WARNINGS) {
+            std::cmp::Ordering::Less => msg,
+            std::cmp::Ordering::Equal => "too many warnings, further ones are not shown",
+            std::cmp::Ordering::Greater => return,
+        };
+        self.diags.push(Diagnostic::warning(msg, &at.file, at.no));
+    }
+
+    /// Whether processing should stop: the error limit or the expansion
+    /// budget is reached.
     fn gave_up(&self) -> bool {
-        self.errors >= MAX_ERRORS
+        self.errors >= MAX_ERRORS || self.exhausted
     }
 
     /// Evaluate against the equate table only; there is no location
@@ -134,15 +254,30 @@ impl Ctx {
         }
     }
 
-    /// Charge `lines` against the expansion budget; `false` (with a
-    /// diagnostic) when it is exhausted.
-    fn spend(&mut self, lines: usize, at: &Line) -> bool {
-        self.expanded = self.expanded.saturating_add(lines);
-        if self.expanded > MAX_EXPANDED_LINES {
-            self.error(format!("expansion exceeds {MAX_EXPANDED_LINES} lines"), at);
-            return false;
+    /// Bytes left in the expansion budget.
+    fn bytes_left(&self) -> usize {
+        MAX_EXPANDED_BYTES.saturating_sub(self.bytes)
+    }
+
+    /// Charge lines and bytes against the expansion budget; `false` (with
+    /// a diagnostic, once) when it is exhausted.
+    fn spend(&mut self, lines: usize, bytes: usize, at: &Line) -> bool {
+        self.lines = self.lines.saturating_add(lines);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.lines <= MAX_EXPANDED_LINES && self.bytes <= MAX_EXPANDED_BYTES {
+            return true;
         }
-        true
+        if !self.exhausted {
+            self.error(
+                format!(
+                    "the source expands to more than {MAX_EXPANDED_LINES} lines or {} MiB",
+                    MAX_EXPANDED_BYTES >> 20
+                ),
+                at,
+            );
+            self.exhausted = true;
+        }
+        false
     }
 }
 
@@ -150,25 +285,38 @@ impl Ctx {
 ///
 /// Returns the statement list and the equate table, which the assembler
 /// copies into its symbol table before pass 1. Diagnostics are appended to
-/// `diags`; any error fails the call.
+/// `diags`; any error fails the call. With `file_access` off, `.include`
+/// is an error and no file is touched.
 pub(crate) fn preprocess(
     source: &str,
     main_name: &str,
     include_paths: &[PathBuf],
+    file_access: bool,
     diags: &mut Vec<Diagnostic>,
 ) -> Result<(Vec<Stmt>, HashMap<String, i64>), ()> {
     let mut ctx = Ctx {
+        include_paths,
+        file_access,
         macros: HashMap::new(),
         equ: HashMap::new(),
+        includes: HashMap::new(),
         diags: Vec::new(),
         errors: 0,
-        depth: 0,
-        expanded: 0,
+        warnings: 0,
+        lines: 0,
+        bytes: 0,
+        exhausted: false,
+        emitted: 0,
+        blocks: 0,
+        include_depth: 0,
+        expanding: Vec::new(),
     };
 
-    let mut lines = Vec::new();
+    let lines = lines_of(source, &Arc::from(main_name));
     let mut stmts = Vec::new();
-    if push_lines(source, main_name, include_paths, 0, &mut ctx, &mut lines).is_ok() {
+    if let Some(first) = lines.first()
+        && ctx.spend(lines.len(), source.len(), first)
+    {
         process_block(&lines, &mut ctx, &mut stmts);
     }
     diags.append(&mut ctx.diags);
@@ -176,80 +324,6 @@ pub(crate) fn preprocess(
         return Err(());
     }
     Ok((stmts, ctx.equ))
-}
-
-/// Append the lines of `source` to `out`, expanding `.include` recursively.
-fn push_lines(
-    source: &str,
-    file: &str,
-    include_paths: &[PathBuf],
-    depth: usize,
-    ctx: &mut Ctx,
-    out: &mut Vec<Line>,
-) -> Result<(), ()> {
-    let dir = Path::new(file)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty());
-    for (idx, raw) in source.lines().enumerate() {
-        let text = strip_comment(raw).trim();
-        if text.is_empty() {
-            continue;
-        }
-        let line = Line {
-            file: file.to_string(),
-            no: idx + 1,
-            text: text.to_string(),
-        };
-        if directive(text) != ".include" {
-            if !ctx.spend(1, &line) {
-                return Err(());
-            }
-            out.push(line);
-            continue;
-        }
-        if depth == MAX_INCLUDE_DEPTH {
-            ctx.error(
-                format!(".include nested deeper than {MAX_INCLUDE_DEPTH} levels"),
-                &line,
-            );
-            return Err(());
-        }
-        let name = strip_quotes(rest_after_word(text));
-        let Some(path) = resolve_include_path(name, dir, include_paths) else {
-            ctx.error(format!("include file not found: `{name}`"), &line);
-            return Err(());
-        };
-        let content = std::fs::read_to_string(&path).map_err(|e| {
-            ctx.error(
-                format!("cannot read include `{}`: {e}", path.display()),
-                &line,
-            );
-        })?;
-        push_lines(
-            &content,
-            &path.to_string_lossy(),
-            include_paths,
-            depth + 1,
-            ctx,
-            out,
-        )?;
-    }
-    Ok(())
-}
-
-/// Resolve an include path: relative to the including file, then as
-/// given, then against each `-I` directory.
-fn resolve_include_path(
-    name: &str,
-    from_dir: Option<&Path>,
-    include_paths: &[PathBuf],
-) -> Option<PathBuf> {
-    from_dir
-        .map(|d| d.join(name))
-        .into_iter()
-        .chain(std::iter::once(PathBuf::from(name)))
-        .chain(include_paths.iter().map(|p| p.join(name)))
-        .find(|candidate| candidate.is_file())
 }
 
 pub fn strip_quotes(s: &str) -> &str {
@@ -261,16 +335,6 @@ pub fn strip_quotes(s: &str) -> &str {
 
 fn first_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or("")
-}
-
-/// The first word of a line, lowercased: the directive it carries, if any.
-fn directive(text: &str) -> String {
-    first_word(text).to_ascii_lowercase()
-}
-
-/// The text after the first word of a line.
-fn rest_after_word(text: &str) -> &str {
-    text[first_word(text).len()..].trim()
 }
 
 fn opens_conditional(word: &str) -> bool {
@@ -286,17 +350,41 @@ fn closes_conditional(word: &str) -> bool {
 fn find_end(lines: &[Line], start: usize, open: &str, close: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (i, line) in lines.iter().enumerate().skip(start) {
-        let word = directive(&line.text);
-        if word == close {
+        if line.word == close {
             if depth == 0 {
                 return Some(i);
             }
             depth -= 1;
-        } else if word == open {
+        } else if line.word == open {
             depth += 1;
         }
     }
     None
+}
+
+/// Define the label a line starts with, if it has one.
+fn define_label(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
+    if let Some(name) = line.label() {
+        if is_symbol_name(name) {
+            push_stmt(stmts, line, StmtKind::Label(name.to_string()));
+        } else {
+            ctx.error(reserved(name), line);
+        }
+    }
+}
+
+fn reserved(name: &str) -> String {
+    format!("`{name}` is a reserved word and cannot name a symbol")
+}
+
+/// Require a line that only structures a block (`.else`, `.endif`, ...) to
+/// carry neither a label nor arguments.
+fn bare(line: &Line, ctx: &mut Ctx) {
+    if line.label().is_some() {
+        ctx.error(format!("`{}` cannot carry a label", line.word), line);
+    } else if !line.args().is_empty() {
+        ctx.error(format!("unexpected text after `{}`", line.word), line);
+    }
 }
 
 /// Process a sequence of lines in which every block is complete.
@@ -304,14 +392,17 @@ fn process_block(lines: &[Line], ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
     let mut i = 0;
     while i < lines.len() && !ctx.gave_up() {
         let line = &lines[i];
-        let word = directive(&line.text);
-        i = match word.as_str() {
+        i = match line.word.as_str() {
             w if opens_conditional(w) => handle_if(lines, i, ctx, stmts),
-            ".macro" => handle_macro_def(lines, i, ctx),
             ".rept" => handle_rept(lines, i, ctx, stmts),
+            ".macro" => handle_macro_def(lines, i, ctx),
+            ".include" => {
+                handle_include(line, ctx, stmts);
+                i + 1
+            }
             ".else" | ".endc" | ".endif" | ".endmacro" | ".endr" => {
                 ctx.error(
-                    format!("`{word}` without a matching opening directive"),
+                    format!("`{}` without a matching opening directive", line.word),
                     line,
                 );
                 i + 1
@@ -324,51 +415,72 @@ fn process_block(lines: &[Line], ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
     }
 }
 
+/// Process the lines of a block one nesting level down. At the nesting
+/// limit the block is reported and skipped.
+fn nested(lines: &[Line], at: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
+    if ctx.blocks == MAX_BLOCK_DEPTH {
+        ctx.error(
+            format!("blocks nested deeper than {MAX_BLOCK_DEPTH} levels"),
+            at,
+        );
+        return;
+    }
+    ctx.blocks += 1;
+    process_block(lines, ctx, stmts);
+    ctx.blocks -= 1;
+}
+
 /// Handle the conditional block opening at `lines[i]`; returns the index
-/// of the line after it. The branch not taken is skipped unparsed.
+/// of the line after it. The branch not taken is skipped unread.
 fn handle_if(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> usize {
     let line = &lines[i];
-    let taken = eval_condition(line, ctx);
+    define_label(line, ctx, stmts);
 
     let mut depth = 0usize;
     let mut else_at = None;
     let mut end_at = None;
     for (j, l) in lines.iter().enumerate().skip(i + 1) {
-        let word = directive(&l.text);
-        if closes_conditional(&word) {
+        let word = l.word.as_str();
+        if closes_conditional(word) {
             if depth == 0 {
                 end_at = Some(j);
                 break;
             }
             depth -= 1;
-        } else if opens_conditional(&word) {
+        } else if opens_conditional(word) {
             depth += 1;
-        } else if word == ".else" && depth == 0 && else_at.is_none() {
-            else_at = Some(j);
+        } else if depth == 0 && word.starts_with(".else") {
+            if word != ".else" {
+                ctx.error(format!("unknown directive `{word}`"), l);
+            } else if else_at.is_some() {
+                ctx.error("a second `.else` in the same conditional", l);
+            } else {
+                bare(l, ctx);
+                else_at = Some(j);
+            }
         }
     }
     let Some(end_at) = end_at else {
-        ctx.error(
-            format!("`{}` without a matching .endif", directive(&line.text)),
-            line,
-        );
+        ctx.error(format!("`{}` without a matching .endif", line.word), line);
         return lines.len();
     };
+    bare(&lines[end_at], ctx);
 
+    let taken = eval_condition(line, ctx);
     let (then_part, else_part) = match else_at {
         Some(e) => (&lines[i + 1..e], &lines[e + 1..end_at]),
         None => (&lines[i + 1..end_at], &lines[end_at..end_at]),
     };
-    process_block(if taken { then_part } else { else_part }, ctx, stmts);
+    nested(if taken { then_part } else { else_part }, line, ctx, stmts);
     end_at + 1
 }
 
 /// Evaluate the condition of an `.if`-family directive. A condition that
 /// cannot be evaluated is reported and counts as false.
 fn eval_condition(line: &Line, ctx: &mut Ctx) -> bool {
-    let word = directive(&line.text);
-    let arg = rest_after_word(&line.text);
-    let test: fn(i64) -> bool = match word.as_str() {
+    let word = line.word.as_str();
+    let arg = line.args();
+    let test: fn(i64) -> bool = match word {
         ".ifdef" | ".ifndef" => {
             if !is_ident(arg) {
                 ctx.error(format!("`{word}` needs a symbol name"), line);
@@ -394,29 +506,36 @@ fn eval_condition(line: &Line, ctx: &mut Ctx) -> bool {
 /// index of the line after the definition.
 fn handle_macro_def(lines: &[Line], i: usize, ctx: &mut Ctx) -> usize {
     let line = &lines[i];
-    let Some(body_end) = find_end(lines, i + 1, ".macro", ".endmacro") else {
+    let Some(end) = find_end(lines, i + 1, ".macro", ".endmacro") else {
         ctx.error(".macro without a matching .endmacro", line);
         return lines.len();
     };
+    bare(&lines[end], ctx);
+    if line.label().is_some() {
+        ctx.error("`.macro` cannot carry a label", line);
+    }
     // The name ends at the first blank or comma; the rest is parameters.
-    let decl = rest_after_word(&line.text);
+    let decl = line.args();
     let (name, params) = decl
         .split_once(|c: char| c == ',' || c.is_whitespace())
         .unwrap_or((decl, ""));
     let name = name.to_ascii_lowercase();
-    let params: Vec<String> = params
-        .split(',')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if !is_ident(&name) || !params.iter().all(|p| is_ident(p)) {
-        ctx.error(".macro needs a name and identifier parameters", line);
-        return body_end + 1;
-    }
-    let body = lines[i + 1..body_end]
+    let params = params.trim();
+    let names = split_args(params.strip_prefix(',').unwrap_or(params));
+    let params: HashMap<String, usize> = names
         .iter()
-        .map(|l| l.text.clone())
+        .enumerate()
+        .map(|(position, name)| (name.to_string(), position))
         .collect();
+    let distinct = params.len() == names.len();
+    if !is_ident(&name) || !names.iter().all(|p| is_ident(p)) || !distinct {
+        ctx.error(
+            ".macro needs a name and distinct identifiers as parameters",
+            line,
+        );
+        return end + 1;
+    }
+    let body = lines[i + 1..end].iter().map(|l| l.text.clone()).collect();
     if ctx
         .macros
         .insert(name.clone(), Macro { params, body })
@@ -424,58 +543,149 @@ fn handle_macro_def(lines: &[Line], i: usize, ctx: &mut Ctx) -> usize {
     {
         ctx.error(format!("macro `{name}` is already defined"), line);
     }
-    body_end + 1
+    end + 1
 }
 
 /// `.rept N` ... `.endr`: process the body N times. Returns the index of
 /// the line after the block.
 fn handle_rept(lines: &[Line], i: usize, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) -> usize {
     let line = &lines[i];
-    let Some(body_end) = find_end(lines, i + 1, ".rept", ".endr") else {
+    define_label(line, ctx, stmts);
+    let Some(end) = find_end(lines, i + 1, ".rept", ".endr") else {
         ctx.error(".rept without a matching .endr", line);
         return lines.len();
     };
-    let body = &lines[i + 1..body_end];
-    match ctx.eval(rest_after_word(&line.text), line) {
+    bare(&lines[end], ctx);
+    let body = &lines[i + 1..end];
+    match ctx.eval(line.args(), line) {
         Some(count @ 0..=1_000_000) => {
             let count = count as usize;
-            if ctx.spend(body.len().saturating_mul(count), line) {
+            let bytes: usize = body.iter().map(|l| l.text.len()).sum();
+            // An iteration costs at least one line, so that repeating an
+            // empty body is not free.
+            let lines = body.len().max(1).saturating_mul(count);
+            if ctx.spend(lines, bytes.saturating_mul(count), line) {
                 for _ in 0..count {
                     if ctx.gave_up() {
                         break;
                     }
-                    process_block(body, ctx, stmts);
+                    nested(body, line, ctx, stmts);
                 }
             }
         }
         Some(count) => ctx.error(format!(".rept count out of range: {count}"), line),
         None => {}
     }
-    body_end + 1
+    end + 1
 }
 
-/// Emit the statements of one ordinary line: an optional label, then a
-/// directive, a macro call or an instruction.
-fn emit_line(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
-    let (label, rest) = split_label(&line.text);
-    if let Some(name) = label {
-        push_stmt(stmts, line, StmtKind::Label(name.to_string()));
-    }
-    if rest.is_empty() {
+/// `.include "file"`: process the file's lines in place.
+fn handle_include(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
+    define_label(line, ctx, stmts);
+    let name = strip_quotes(line.args());
+    if name.is_empty() {
+        ctx.error(".include needs a file name", line);
         return;
     }
-    let text = rest;
-    let word = first_word(text);
-    let args = text[word.len()..].trim();
-    let word = word.to_ascii_lowercase();
+    if !ctx.file_access {
+        ctx.error(".include: file access is disabled", line);
+        return;
+    }
+    if ctx.include_depth == MAX_INCLUDE_DEPTH {
+        ctx.error(
+            format!(".include nested deeper than {MAX_INCLUDE_DEPTH} levels"),
+            line,
+        );
+        return;
+    }
+    let key = (Arc::clone(&line.file), name.to_string());
+    let lines = match ctx.includes.get(&key) {
+        Some(lines) => Arc::clone(lines),
+        None => match load_include(name, &line.file, ctx.include_paths, ctx.bytes_left()) {
+            Ok(lines) => {
+                ctx.includes.insert(key, Arc::clone(&lines));
+                lines
+            }
+            Err(e) => {
+                ctx.error(e, line);
+                return;
+            }
+        },
+    };
+    let bytes: usize = lines.iter().map(|l| l.text.len()).sum();
+    if ctx.spend(lines.len().max(1), bytes, line) {
+        ctx.include_depth += 1;
+        nested(&lines, line, ctx, stmts);
+        ctx.include_depth -= 1;
+    }
+}
 
-    if ctx.macros.contains_key(&word) {
-        invoke_macro(&word, args, line, ctx, stmts);
+/// Find and read an include file: next to the including file, then as
+/// given, then in each `-I` directory. Only regular files qualify.
+fn load_include(
+    name: &str,
+    from: &str,
+    include_paths: &[PathBuf],
+    limit: usize,
+) -> Result<Arc<[Line]>, String> {
+    let dir = Path::new(from)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    let path = dir
+        .map(|d| d.join(name))
+        .into_iter()
+        .chain(std::iter::once(PathBuf::from(name)))
+        .chain(include_paths.iter().map(|p| p.join(name)))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("include file not found: `{name}`"))?;
+    let text = read_text(&path, limit)
+        .map_err(|e| format!("cannot read include `{}`: {e}", path.display()))?;
+    let file: Arc<str> = Arc::from(path.to_string_lossy().as_ref());
+    Ok(lines_of(&text, &file).into())
+}
+
+/// Read a text file of at most `limit` bytes.
+fn read_text(path: &Path, limit: usize) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("the file exceeds the remaining source size budget".to_string());
+    }
+    decode_source(bytes)
+}
+
+/// Decode source text, naming the line of the first byte that is not
+/// valid UTF-8.
+pub fn decode_source(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|e| {
+        let valid = e.utf8_error().valid_up_to();
+        let line = 1 + e.as_bytes()[..valid]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        format!("line {line} is not valid UTF-8")
+    })
+}
+
+/// Emit the statements of one ordinary line: an optional label, then an
+/// equate, a macro call, a directive or an instruction.
+fn emit_line(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
+    define_label(line, ctx, stmts);
+    let stmt = line.stmt();
+    if stmt.is_empty() {
         return;
     }
-    if let Some((name, value)) = split_equate(text) {
+    let word = line.word.as_str();
+    let args = line.args();
+
+    if let Some((name, value)) = split_equate(stmt) {
         if name == "*" {
             push_stmt(stmts, line, StmtKind::Org(value.to_string()));
+        } else if !is_symbol_name(name) {
+            ctx.error(reserved(name), line);
         } else if let Some(v) = ctx.eval(value, line)
             && ctx.equ.insert(name.to_string(), v).is_some()
         {
@@ -483,54 +693,89 @@ fn emit_line(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
         }
         return;
     }
+    if ctx.macros.contains_key(word) {
+        invoke_macro(word, args, line, ctx, stmts);
+        return;
+    }
 
-    let kind = match word.as_str() {
-        ".org" => StmtKind::Org(args.to_string()),
-        ".setcpu" => StmtKind::SetCpu(strip_quotes(args).to_string()),
-        ".byte" | ".dc.b" => data(1, args),
-        ".word" | ".dw" | ".dc.w" => data(2, args),
-        ".long" | ".dc.l" => data(4, args),
-        ".ds" | ".block" => {
-            let (count, fill) = match args.split_once(',') {
-                Some((count, fill)) => (count, Some(fill.trim().to_string())),
-                None => (args, None),
-            };
-            StmtKind::Reserve {
-                count: count.trim().to_string(),
-                fill,
+    let kind = match word {
+        ".org" => Some(StmtKind::Org(args.to_string())),
+        ".setcpu" => Some(StmtKind::SetCpu(strip_quotes(args).to_string())),
+        ".byte" | ".dc.b" => data(1, line, ctx),
+        ".word" | ".dw" | ".dc.w" => data(2, line, ctx),
+        ".long" | ".dc.l" => data(4, line, ctx),
+        ".ds" | ".block" => match split_args(args).as_slice() {
+            [count] => Some(StmtKind::Reserve {
+                count: count.to_string(),
+                fill: None,
+            }),
+            [count, fill] => Some(StmtKind::Reserve {
+                count: count.to_string(),
+                fill: Some(fill.to_string()),
+            }),
+            _ => {
+                ctx.error(
+                    format!("`{word}` takes a count and an optional fill value"),
+                    line,
+                );
+                None
             }
-        }
-        ".incbin" => StmtKind::IncBin(strip_quotes(args).to_string()),
+        },
+        ".incbin" => Some(StmtKind::IncBin(strip_quotes(args).to_string())),
         ".warn" => {
-            let message = strip_quotes(args);
-            ctx.diags
-                .push(Diagnostic::warning(message, &line.file, line.no));
-            return;
+            ctx.warning(strip_quotes(args), line);
+            None
         }
         ".error" => {
             ctx.error(strip_quotes(args), line);
-            return;
+            None
         }
         w if w.starts_with('.') => {
             ctx.error(format!("unknown directive `{w}`"), line);
-            return;
+            None
         }
-        _ => StmtKind::Ins {
-            mnemonic: word,
-            ops: split_operands(args)
-                .into_iter()
-                .map(parse_operand)
-                .collect(),
-        },
+        _ => Some(StmtKind::Ins {
+            mnemonic: word.to_string(),
+            operands: args.to_string(),
+        }),
     };
+    let Some(kind) = kind else {
+        return;
+    };
+    // No program is larger than the address space. Stopping here, rather
+    // than in the assembler's layout pass, keeps a source of nothing but
+    // data from being turned into millions of statements first.
+    ctx.emitted += match &kind {
+        StmtKind::Ins { .. } => 1,
+        StmtKind::Data { size, items } => items
+            .iter()
+            .map(|item| match item {
+                DataItem::Expr(_) => usize::from(*size),
+                DataItem::Str(text) => text.len(),
+            })
+            .sum(),
+        _ => 0,
+    };
+    if ctx.emitted > ADDRESS_SPACE {
+        ctx.error(PROGRAM_TOO_LARGE, line);
+        ctx.exhausted = true;
+        return;
+    }
     push_stmt(stmts, line, kind);
 }
 
 /// Expand one macro call and process the resulting lines, which keep the
 /// location of the call.
 fn invoke_macro(name: &str, args_text: &str, at: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
+    if ctx.expanding.len() == MAX_MACRO_DEPTH {
+        ctx.error(
+            format!("macro `{name}`: expansion nested deeper than {MAX_MACRO_DEPTH} levels"),
+            at,
+        );
+        return;
+    }
     let m = &ctx.macros[name];
-    let args = split_operands(args_text);
+    let args = split_args(args_text);
     if args.len() > m.params.len() {
         let message = format!(
             "macro `{name}`: {} argument(s), takes at most {}",
@@ -540,53 +785,90 @@ fn invoke_macro(name: &str, args_text: &str, at: &Line, ctx: &mut Ctx, stmts: &m
         ctx.error(message, at);
         return;
     }
-    let lines: Vec<Line> = m
-        .body
-        .iter()
-        .map(|raw| Line {
-            text: substitute(raw, &m.params, &args),
-            ..at.clone()
-        })
-        .filter(|l| !l.text.is_empty())
-        .collect();
-    if ctx.depth == MAX_MACRO_DEPTH {
-        ctx.error(
-            format!("macro `{name}`: expansion nested deeper than {MAX_MACRO_DEPTH} levels"),
-            at,
-        );
-        return;
+    // Substitution can multiply text (an argument used twice, passed down
+    // again), so it stops as soon as the budget cannot pay for it.
+    let budget = ctx.bytes_left();
+    let mut bytes = 0usize;
+    let mut lines = Vec::with_capacity(m.body.len());
+    let mut fits = true;
+    for raw in &m.body {
+        match substitute(raw, &m.params, &args, budget - bytes) {
+            Some(text) => {
+                bytes += text.len();
+                lines.extend(Line::new(&at.file, at.no, &text));
+            }
+            None => {
+                fits = false;
+                break;
+            }
+        }
     }
-    if !ctx.spend(lines.len(), at) {
-        return;
+    // A call costs at least one line, so that an empty macro is not free.
+    let cost = if fits { bytes } else { usize::MAX };
+    if ctx.spend(m.body.len().max(1), cost, at) {
+        let first = stmts.len();
+        ctx.expanding.push(name.to_string());
+        nested(&lines, at, ctx, stmts);
+        ctx.expanding.pop();
+        // An inner call has marked its statements already; the rest of
+        // what this call produced is this macro's.
+        let name: Arc<str> = Arc::from(name);
+        for stmt in &mut stmts[first..] {
+            stmt.in_macro.get_or_insert_with(|| Arc::clone(&name));
+        }
     }
-    ctx.depth += 1;
-    process_block(&lines, ctx, stmts);
-    ctx.depth -= 1;
 }
 
-/// Replace every whole-identifier occurrence of a parameter in `body`
-/// with its argument; a parameter without an argument becomes empty.
-fn substitute(body: &str, params: &[String], args: &[&str]) -> String {
-    let is_ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+/// Replace every parameter that appears in `body` as a whole identifier
+/// with its argument; a parameter without an argument is replaced by
+/// nothing. Strings, character literals, number literals and directive
+/// names are copied unchanged. `None` when the result would exceed `limit`
+/// bytes.
+fn substitute(
+    body: &str,
+    params: &HashMap<String, usize>,
+    args: &[&str],
+    limit: usize,
+) -> Option<String> {
+    let bytes = body.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+    let run = |from: usize, keep: &dyn Fn(u8) -> bool| {
+        from + bytes[from..].iter().take_while(|b| keep(**b)).count()
+    };
     let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while !rest.is_empty() {
-        let word_len = rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len());
-        if word_len == 0 {
-            // Copy the run of non-identifier text up to the next word.
-            let gap = rest.find(is_ident_char).unwrap_or(rest.len());
-            out.push_str(&rest[..gap]);
-            rest = &rest[gap..];
-            continue;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        let mut replacement = None;
+        if b == b'"' {
+            // A string: up to and including its closing quote.
+            i = (run(i + 1, &|b| b != b'"') + 1).min(bytes.len());
+        } else if b == b'\'' && bytes.get(i + 2) == Some(&b'\'') {
+            i += 3;
+        } else if b == b'$' || b.is_ascii_digit() {
+            // A number literal, with any radix prefix or digits it has.
+            i = run(i + 1, &ident);
+        } else if b == b'%' {
+            i = run(i + 1, &|b| b == b'0' || b == b'1');
+        } else if b == b'.' {
+            // A directive name.
+            i = run(i + 1, &ident);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            i = run(i + 1, &ident);
+            replacement = params
+                .get(&body[start..i])
+                .map(|position| args.get(*position).copied().unwrap_or(""));
+        } else {
+            // Any other character, whatever its encoded length.
+            i += body[i..].chars().next().map_or(1, char::len_utf8);
         }
-        let word = &rest[..word_len];
-        match params.iter().position(|p| p == word) {
-            Some(idx) => out.push_str(args.get(idx).copied().unwrap_or("")),
-            None => out.push_str(word),
+        out.push_str(replacement.unwrap_or(&body[start..i]));
+        if out.len() > limit {
+            return None;
         }
-        rest = &rest[word_len..];
     }
-    out.trim().to_string()
+    Some(out)
 }
 
 /// Split `name = expr` / `name equ expr` / `* = expr` into `(name, expr)`.
@@ -597,45 +879,61 @@ fn split_equate(text: &str) -> Option<(&str, &str)> {
             return Some((lhs, rhs.trim()));
         }
     }
-    let mut parts = text.splitn(3, char::is_whitespace);
-    let (lhs, sep, rhs) = (parts.next()?, parts.next()?, parts.next()?);
-    (is_ident(lhs) && sep.eq_ignore_ascii_case("equ")).then_some((lhs, rhs.trim()))
+    let name = first_word(text);
+    let rest = text[name.len()..].trim_start();
+    let sep = first_word(rest);
+    let value = rest[sep.len()..].trim();
+    // Without a value this is an instruction with an operand, which names
+    // no symbol (`equ` is reserved) and is reported as such.
+    (is_ident(name) && sep.eq_ignore_ascii_case("equ") && !value.is_empty())
+        .then_some((name, value))
 }
 
 fn push_stmt(stmts: &mut Vec<Stmt>, line: &Line, kind: StmtKind) {
     stmts.push(Stmt {
         kind,
         line: line.no,
-        file: line.file.clone(),
+        file: Arc::clone(&line.file),
+        in_macro: None,
     });
 }
 
-/// Parse the items of a data directive: comma-separated expressions and
+/// Parse a data directive: comma-separated expressions and, for bytes,
 /// double-quoted strings.
-fn data(size: u8, args: &str) -> StmtKind {
-    let mut items = Vec::new();
-    let mut start = 0;
-    let mut in_string = false;
-    for (i, c) in args.char_indices() {
-        match c {
-            '"' => in_string = !in_string,
-            ',' if !in_string => {
-                items.push(DataItem::from_text(&args[start..i]));
-                start = i + 1;
-            }
-            _ => {}
-        }
+fn data(size: u8, line: &Line, ctx: &mut Ctx) -> Option<StmtKind> {
+    // More values than the address space has bytes, on a single line: say
+    // so before building a list of them. (A comma inside a string counts
+    // too, and stands for a byte just the same.)
+    if line.args().bytes().filter(|b| *b == b',').count() >= ADDRESS_SPACE {
+        ctx.error(PROGRAM_TOO_LARGE, line);
+        ctx.exhausted = true;
+        return None;
     }
-    items.push(DataItem::from_text(&args[start..]));
-    StmtKind::Data { size, items }
+    let items: Vec<DataItem> = split_args(line.args())
+        .into_iter()
+        .map(DataItem::from_text)
+        .collect();
+    if items.is_empty() {
+        ctx.error(format!("`{}` needs at least one value", line.word), line);
+        return None;
+    }
+    if size != 1 && items.iter().any(|i| matches!(i, DataItem::Str(_))) {
+        ctx.error(
+            format!("`{}` takes numbers; a string belongs in `.byte`", line.word),
+            line,
+        );
+        return None;
+    }
+    Some(StmtKind::Data { size, items })
 }
 
 impl DataItem {
     fn from_text(t: &str) -> Self {
-        let t = t.trim();
+        // One pair of quotes around text without quotes; anything else is
+        // left to the expression parser, which rejects it.
         match t.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-            Some(inner) => DataItem::Str(inner.to_string()),
-            None => DataItem::Expr(t.to_string()),
+            Some(inner) if !inner.contains('"') => DataItem::Str(inner.to_string()),
+            _ => DataItem::Expr(t.to_string()),
         }
     }
 }
@@ -648,24 +946,25 @@ mod tests {
 
     fn run(src: &str) -> Result<Parsed, Vec<String>> {
         let mut diags = vec![];
-        preprocess(src, "test.s", &[], &mut diags).map_err(|()| {
+        preprocess(src, "test.s", &[], false, &mut diags).map_err(|()| {
             assert!(!diags.is_empty(), "failure without a diagnostic");
             diags.into_iter().map(|d| d.message).collect()
         })
     }
 
-    /// The mnemonics (with operand text) a source expands to.
+    /// The statements a source expands to, one string each.
     fn code(src: &str) -> Vec<String> {
         let (stmts, _) = run(src).unwrap_or_else(|e| panic!("{e:?}"));
         stmts
             .iter()
-            .filter_map(|st| match &st.kind {
-                StmtKind::Ins { mnemonic, ops } => {
-                    let ops: Vec<&str> = ops.iter().map(Operand::text).collect();
-                    Some(format!("{mnemonic} {}", ops.join(",")).trim().to_string())
+            .map(|st| match &st.kind {
+                StmtKind::Ins { mnemonic, operands } => {
+                    format!("{mnemonic} {operands}").trim().to_string()
                 }
-                StmtKind::Label(name) => Some(format!("{name}:")),
-                _ => None,
+                StmtKind::Label(name) => format!("{name}:"),
+                StmtKind::Data { size, items } => format!(".data{size} x{}", items.len()),
+                StmtKind::Org(e) => format!(".org {e}"),
+                other => format!("{other:?}"),
             })
             .collect()
     }
@@ -678,86 +977,185 @@ mod tests {
     fn labels_and_instructions() {
         assert_eq!(
             code("start: lda #$12\nnop\n; comment only\nloop:\n  bra loop\n"),
-            ["start:", "lda $12", "nop", "loop:", "bra loop"]
+            ["start:", "lda #$12", "nop", "loop:", "bra loop"]
         );
-        assert_eq!(code("lda ($12),y\n"), ["lda ($12),y"]);
-        assert_eq!(code("LDA $12,X\n"), ["lda $12,X"]);
+        assert_eq!(code("LDA ($12), Y ; c\n"), ["lda ($12), Y"]);
+        assert_eq!(code("\u{feff}start: nop\n"), ["start:", "nop"]);
+        // Reserved words name no symbol, as a label or as an equate.
+        for src in ["a: nop", "A = 5", "equ: nop", "EQU = 5", "a equ 5"] {
+            let e = run(&format!("{src}\n")).unwrap_err();
+            assert!(
+                e.iter().any(|e| e.contains("reserved word")),
+                "{src}: {e:?}"
+            );
+        }
+        // An operand spelled like the keyword is an operand (of a symbol
+        // that cannot exist), not half an equate.
+        assert_eq!(code("bne equ\n"), ["bne equ"]);
+        assert!(error("x equ equ\n").contains("undefined symbol `equ`"));
     }
 
     #[test]
     fn conditionals() {
-        let pick = |cond: &str| code(&format!("a = 1\nz = 0\n{cond}\nnop\n.else\nrts\n.endif\n"));
+        let pick = |cond: &str| code(&format!("a1 = 1\nz = 0\n{cond}\nnop\n.else\nrts\n.endif\n"));
         for taken in [
-            ".if a",
-            ".ifne a",
+            ".if a1",
+            ".ifne a1",
             ".ifeq z",
-            ".ifgt a",
+            ".ifgt a1",
             ".ifge z",
             ".ifle z",
-            ".iflt 0-a",
+            ".iflt 0-a1",
         ] {
             assert_eq!(pick(taken), ["nop"], "{taken}");
         }
         for skipped in [
-            ".if z", ".ifne z", ".ifeq a", ".ifgt z", ".iflt a", ".ifle a",
+            ".if z", ".ifne z", ".ifeq a1", ".ifgt z", ".iflt a1", ".ifle a1",
         ] {
             assert_eq!(pick(skipped), ["rts"], "{skipped}");
         }
-        assert_eq!(pick(".ifdef a"), ["nop"]);
+        assert_eq!(pick(".ifdef a1"), ["nop"]);
         assert_eq!(pick(".ifdef nope"), ["rts"]);
         assert_eq!(pick(".ifndef nope"), ["nop"]);
         assert_eq!(pick(".if 2 * 3 - 6"), ["rts"]);
+        // A label in front of the opening directive is defined either way.
+        assert_eq!(code("top: .if 0\nnop\n.endif\nrts\n"), ["top:", "rts"]);
     }
 
     #[test]
-    fn nested_conditionals_skip_as_a_unit() {
+    fn skipped_branches_are_not_read() {
         let src = ".if 0\n.if 1\nnop\n.else\nbrk\n.endif\n.else\nrts\n.endif\nclc\n";
         assert_eq!(code(src), ["rts", "clc"]);
-        // The skipped branch is not parsed at all.
         assert_eq!(code(".if 0\n.bogus\nx = 1 +\n.endc\nnop\n"), ["nop"]);
+        // Not even an include is touched (file access is off in tests).
+        assert_eq!(
+            code(".if 0\n.include \"missing.s\"\n.endif\nnop\n"),
+            ["nop"]
+        );
+        assert!(error(".if 1\n.include \"missing.s\"\n.endif\n").contains("file access"));
     }
 
     #[test]
-    fn conditional_errors() {
+    fn conditional_structure_errors() {
         assert!(error(".if 1\nnop\n").contains("without a matching .endif"));
         assert!(error(".endif\n").contains("without a matching opening"));
         assert!(error(".else\n").contains("without a matching opening"));
         assert!(error(".ifxx 1\n.endif\n").contains("unknown directive"));
         assert!(error(".if nope\n.endif\n").contains("undefined symbol"));
         assert!(error(".if *\n.endif\n").contains("location counter"));
+        // The outcome must not depend on which branch is taken.
+        for cond in [".if 0", ".if 1"] {
+            let e = |body: &str| error(&format!("{cond}\nnop\n{body}\n.endif\n"));
+            assert!(e(".else\n.else").contains("second `.else`"), "{cond}");
+            assert!(e(".else junk").contains("unexpected text"), "{cond}");
+            assert!(e("lab: .else").contains("cannot carry a label"), "{cond}");
+            assert!(
+                e(".elseif 1").contains("unknown directive `.elseif`"),
+                "{cond}"
+            );
+        }
+        assert!(error(".if 1\n.endif junk\n").contains("unexpected text"));
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let nest = |n: usize| format!("{}nop\n{}", ".if 1\n".repeat(n), ".endif\n".repeat(n));
+        assert_eq!(code(&nest(MAX_BLOCK_DEPTH)), ["nop"]);
+        assert!(error(&nest(MAX_BLOCK_DEPTH + 1)).contains("nested deeper"));
+        // Far beyond the limit, and not taken: still no deep recursion.
+        assert!(error(&nest(50_000)).contains("nested deeper"));
+        assert_eq!(
+            code(&format!(".if 0\n{}.endif\nrts\n", nest(50_000))),
+            ["rts"]
+        );
     }
 
     #[test]
     fn macros() {
         // Both separators between the name and the first parameter.
         for decl in [
-            ".macro store, a, b",
-            ".macro store a, b",
-            ".MACRO Store a,b",
+            ".macro store, p, q",
+            ".macro store p, q",
+            ".MACRO Store p,q",
         ] {
-            let src = format!("{decl}\nsta a\nldx b\n.endmacro\nstore $12,$34\nSTORE 1,2\n");
+            let src = format!("{decl}\nsta p\nldx q\n.endmacro\nstore $12,$34\nSTORE 1,2\n");
             assert_eq!(
                 code(&src),
                 ["sta $12", "ldx $34", "sta 1", "ldx 2"],
                 "{decl}"
             );
         }
-        // Whole identifiers only: the `a` in `sta` and `$a0` stays.
-        assert_eq!(
-            code(".macro m a\nsta $a0+a\n.endmacro\nm 1\n"),
-            ["sta $a0+1"]
-        );
         // Bodies take labels, conditionals and nested calls.
         let src = ".macro inner v\nlda #v\n.endmacro\n.macro outer n\n.if n\ntop: inner n\n.endif\n.endmacro\nouter 5\nouter 0\n";
-        assert_eq!(code(src), ["top:", "lda 5"]);
+        assert_eq!(code(src), ["top:", "lda #5"]);
+        // A macro and an equate may share a name; `name = ...` defines.
+        let src = ".macro count n\n.byte n\n.endmacro\ncount = 5\ncount 1\n";
+        let (stmts, equ) = run(src).unwrap();
+        assert_eq!((stmts.len(), equ["count"]), (1, 5));
+    }
+
+    #[test]
+    fn macro_arguments() {
+        let m2 = |call: &str| code(&format!(".macro m p, q\nlda p\nldx q\n.endmacro\n{call}\n"));
+        assert_eq!(m2("m 1, 2"), ["lda 1", "ldx 2"]);
+        // Empty and missing arguments are replaced by nothing, in place.
+        assert_eq!(m2("m , 2"), ["lda", "ldx 2"]);
+        assert_eq!(m2("m 1"), ["lda 1", "ldx"]);
+        assert_eq!(m2("m"), ["lda", "ldx"]);
+        // Parentheses and strings keep their commas; nothing else does.
+        assert_eq!(m2("m (1+2), $d020"), ["lda (1+2)", "ldx $d020"]);
+        assert_eq!(m2("m f(1,2), 3"), ["lda f(1,2)", "ldx 3"]);
+        assert_eq!(
+            code(".macro s t\n.byte t, 0\n.endmacro\ns \"a, b\"\n"),
+            [".data1 x2"]
+        );
+        assert!(error(".macro m p\n.endmacro\nm 1,2\n").contains("at most 1"));
+    }
+
+    #[test]
+    fn macro_substitution_respects_tokens() {
+        let expand = |params: &str, body: &str, args: &str| {
+            code(&format!(".macro m {params}\n{body}\n.endmacro\nm {args}\n"))
+        };
+        // Whole identifiers only, and dots belong to identifiers.
+        assert_eq!(expand("a1", "sta $a1+a1", "7"), ["sta $a1+7"]);
+        assert_eq!(expand("lo", "lda tab.lo+lo", "7"), ["lda tab.lo+7"]);
+        assert_eq!(expand("p.x", "lda p.x", "7"), ["lda 7"]);
+        // Literals and directive names are not identifiers.
+        assert_eq!(
+            expand("b", "lda #$b+0xb+%1+'b'+b", "7"),
+            ["lda #$b+0xb+%1+'b'+7"]
+        );
+        assert_eq!(expand("byte", ".byte byte", "7"), [".data1 x1"]);
+        let (stmts, _) = run(".macro m p\n.byte \"p q\", p\n.endmacro\nm 1\n").unwrap();
+        let StmtKind::Data { items, .. } = &stmts[0].kind else {
+            panic!("expected data")
+        };
+        assert!(matches!(&items[0], DataItem::Str(s) if s == "p q"));
+        assert!(matches!(&items[1], DataItem::Expr(e) if e == "1"));
+        // A parameter can name a label, a mnemonic or part of an operand.
+        assert_eq!(
+            expand("l, op", "l: op #1", "here, lda"),
+            ["here:", "lda #1"]
+        );
+        assert_eq!(expand("p", "caf\u{e9} p", "1"), ["caf\u{e9} 1"]);
     }
 
     #[test]
     fn macro_errors() {
         assert!(error(".macro m\nnop\n").contains("without a matching .endmacro"));
         assert!(error(".macro\n.endmacro\n").contains("needs a name"));
+        assert!(error(".macro m p, p\n.endmacro\n").contains("distinct"));
+        assert!(error(".macro m 1\n.endmacro\n").contains("identifiers"));
+        assert!(error("l: .macro m\n.endmacro\n").contains("cannot carry a label"));
+        assert!(error(".macro m\n.endmacro junk\n").contains("unexpected text"));
         assert!(error(".macro m\n.endmacro\n.macro m\n.endmacro\n").contains("already defined"));
-        assert!(error(".macro m a\n.endmacro\nm 1,2\n").contains("at most 1"));
+        // Errors inside an expansion name the macro.
+        let e = error(".macro m\n.bogus\n.endmacro\nm\n");
+        assert!(
+            e.contains("unknown directive `.bogus` (in macro `m`)"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -765,18 +1163,62 @@ mod tests {
         // Unbounded depth.
         assert!(error(".macro m\nm\n.endmacro\nm\n").contains("nested deeper"));
         // Bounded depth, unbounded breadth: 2^32 lines without the budget.
-        let fan = ".macro m\nm\nm\n.endmacro\nm\n";
-        assert!(error(fan).contains("nested deeper") || error(fan).contains("exceeds"));
-        assert!(error(".rept 1000000\nnop\nnop\n.endr\n").contains("exceeds"));
+        assert!(error(".macro m\nm\nm\n.endmacro\nm\n").contains("nested deeper"));
+        // An argument that grows at every level.
+        let e = error(".macro m p\nm p+p\n.endmacro\nm 1\n");
+        assert!(
+            e.contains("nested deeper") || e.contains("expands to more"),
+            "{e}"
+        );
+        let e = error(".macro m p\nm p+p+p+p+p+p+p+p\n.endmacro\nm 1\n");
+        assert!(e.contains("expands to more"), "{e}");
+        // Lines (of statements that emit nothing, or the size of the
+        // program would end the run first).
+        assert!(error(".rept 1000000\n.org 0\n.org 0\n.endr\n").contains("expands to more"));
         assert!(error(".rept 1000001\n.endr\n").contains("out of range"));
-        assert!(error(".rept 1000\n.rept 1000\nnop\nnop\n.endr\n.endr\n").contains("exceeds"));
+        let nested = ".rept 1000\n.rept 1000\n.org 0\n.org 0\n.endr\n.endr\n";
+        assert!(error(nested).contains("expands to more"));
+        // Bytes: one long line, repeated.
+        let long = format!(".rept 100000\n.byte \"{}\"\n.endr\n", "A".repeat(20_000));
+        assert!(error(&long).contains("expands to more"));
+        // A program larger than the address space ends the run at once.
+        let big = format!(".rept 200\n.byte {}\n.endr\n", "1,".repeat(999) + "1");
+        assert_eq!(error(&big), PROGRAM_TOO_LARGE);
+        assert_eq!(error(".rept 65537\nnop\n.endr\n"), PROGRAM_TOO_LARGE);
+        let wide = format!(".byte {}1\n", "1,".repeat(ADDRESS_SPACE));
+        assert_eq!(error(&wide), PROGRAM_TOO_LARGE);
+        let full = format!(".byte {}1\n", "1,".repeat(ADDRESS_SPACE - 1));
+        assert_eq!(code(&full), [format!(".data1 x{ADDRESS_SPACE}")]);
+        assert_eq!(code(".rept 65536\nnop\n.endr\n").len(), 65536);
+        // A macro with very many parameters costs no more to define or
+        // to call than its text is long.
+        let names: Vec<String> = (0..20_000).map(|i| format!("p{i}")).collect();
+        let many = format!(
+            ".macro m {}\n.endmacro\n.rept 2000\nm 1\n.endr\n",
+            names.join(",")
+        );
+        assert!(code(&many).is_empty());
+        // Iterations and calls that produce nothing are not free.
+        assert!(error(".rept 1000\n.rept 1000000\n.endr\n.endr\n").contains("expands"));
+        let free = ".macro m\n.endmacro\n.rept 1000\n.rept 1000\nm\nm\n.endr\n.endr\n";
+        assert!(error(free).contains("expands to more"));
     }
 
     #[test]
-    fn error_storms_are_cut_short() {
+    fn diagnostics_are_capped() {
         let all = run(".rept 100000\n.bogus\n.endr\n").unwrap_err();
         assert_eq!(all.len(), MAX_ERRORS + 1);
         assert_eq!(all[MAX_ERRORS], TOO_MANY_ERRORS);
+
+        let mut diags = vec![];
+        let src = ".rept 5000\n.warn \"w\"\n.endr\nnop\n";
+        preprocess(src, "t.s", &[], false, &mut diags).unwrap();
+        assert_eq!(diags.len(), MAX_WARNINGS);
+        assert!(
+            diags[MAX_WARNINGS - 1]
+                .message
+                .contains("too many warnings")
+        );
     }
 
     #[test]
@@ -787,17 +1229,21 @@ mod tests {
             ["nop", "nop", "rts", "nop", "nop", "rts"]
         );
         assert_eq!(code(".rept 0\nnop\n.endr\nrts\n"), ["rts"]);
+        assert_eq!(code("l: .rept 1\nnop\n.endr\n"), ["l:", "nop"]);
         assert!(error(".rept 2\nnop\n").contains("without a matching .endr"));
+        assert!(error(".rept 2\nnop\n.endr 5\n").contains("unexpected text"));
     }
 
     #[test]
     fn equates() {
-        let (stmts, equ) = run("x = 5\ny=x*2+1\nZ equ $10\n* = $c000\n*=$c000\n").unwrap();
-        assert_eq!((equ["x"], equ["y"], equ["Z"]), (5, 11, 16));
-        assert!(stmts.iter().all(|s| matches!(s.kind, StmtKind::Org(_))));
+        let src = "x = 5\ny=x*2+1\nZ equ $10\nW  EQU\t$11\n* = $c000\n*=$c000\n";
+        let (stmts, equ) = run(src).unwrap();
+        assert_eq!((equ["x"], equ["y"], equ["Z"], equ["W"]), (5, 11, 16, 17));
+        assert_eq!(code(src), [".org $c000", ".org $c000"]);
         assert_eq!(stmts.len(), 2);
         assert!(error("x = 1\nx = 2\n").contains("already defined"));
         assert!(error("x = * + 1\n").contains("location counter"));
+        assert!(error("x = $7FFFFFFFFFFFFFFF + 1\n").contains("overflow"));
     }
 
     #[test]
@@ -812,10 +1258,29 @@ mod tests {
         assert!(
             matches!(&stmts[2].kind, StmtKind::Reserve { count, fill: Some(f) } if count == "4" && f == "$ff")
         );
+        assert!(error(".byte\n").contains("at least one value"));
+        assert!(error(".word \"ab\"\n").contains("belongs in `.byte`"));
+        assert!(error(".ds\n").contains("takes a count"));
+        assert!(error(".ds 1, 2, 3\n").contains("takes a count"));
+        // A malformed string is not silently taken apart.
+        for bad in [".byte \"a\"\"b\"", ".byte \"a\" \"b\""] {
+            let (stmts, _) = run(&format!("{bad}\n")).unwrap();
+            let StmtKind::Data { items, .. } = &stmts[0].kind else {
+                panic!("expected data")
+            };
+            assert!(matches!(&items[0], DataItem::Expr(_)), "{bad}");
+        }
     }
 
     #[test]
     fn unknown_directive() {
         assert!(error(".frobnicate 1\n").contains("unknown directive `.frobnicate`"));
+    }
+
+    #[test]
+    fn source_decoding() {
+        assert_eq!(decode_source(b"nop\n".to_vec()).unwrap(), "nop\n");
+        let e = decode_source(b"nop\n; caf\xe9\nrts\n".to_vec()).unwrap_err();
+        assert!(e.contains("line 2"), "{e}");
     }
 }

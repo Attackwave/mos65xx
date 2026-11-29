@@ -1,4 +1,5 @@
-//! Line-level tokenizing for 65xx assembly: comments, labels, operands.
+//! Line-level tokenizing for 65xx assembly: comments, labels, argument
+//! lists.
 //!
 //! A line is `[label:] [mnemonic [operand [, operand]]] [; comment]`.
 //! A label is an identifier followed by `:`. Comments start at `;` and run
@@ -38,35 +39,40 @@ pub fn split_label(line: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Split the operand part of an instruction line on top-level commas.
+/// Whether `s` can name a symbol: an identifier that is not a reserved
+/// word. `a` in operand position names the accumulator, and `equ` after a
+/// name defines an equate, so a symbol of either name would be ambiguous.
+pub fn is_symbol_name(s: &str) -> bool {
+    is_ident(s) && !["a", "equ"].iter().any(|r| s.eq_ignore_ascii_case(r))
+}
+
+/// Split a comma-separated list into its trimmed fields.
 ///
-/// Commas inside parentheses do not split (`($12,x)` is one operand), nor
-/// does the comma that attaches the index to a closed paren
-/// (`($12),y` is one operand, while `bbr0 $12,*+4` splits in two).
-pub fn split_operands(text: &str) -> Vec<&str> {
+/// A comma inside parentheses or inside a double-quoted string does not
+/// separate. Empty fields are kept, so the caller can tell `a,,b` from
+/// `a,b`; an empty or blank `text` has no fields at all.
+pub fn split_args(text: &str) -> Vec<&str> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut depth = 0i32;
+    let mut depth = 0usize;
+    let mut in_string = false;
     let mut start = 0;
-    let mut last: Option<char> = None;
     for (i, c) in text.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 && last != Some(')') => {
-                out.push(&text[start..i]);
+            '"' => in_string = !in_string,
+            '(' if !in_string => depth += 1,
+            ')' if !in_string => depth = depth.saturating_sub(1),
+            ',' if !in_string && depth == 0 => {
+                out.push(text[start..i].trim());
                 start = i + 1;
             }
             _ => {}
         }
-        if !c.is_whitespace() {
-            last = Some(c);
-        }
     }
-    out.push(&text[start..]);
-    out.into_iter()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+    out.push(text[start..].trim());
+    out
 }
 
 #[cfg(test)]
@@ -104,12 +110,32 @@ mod tests {
     }
 
     #[test]
-    fn operands() {
-        assert_eq!(split_operands("$12"), vec!["$12"]);
-        assert_eq!(split_operands("($12,x)"), vec!["($12,x)"]);
-        assert_eq!(split_operands("($12),y"), vec!["($12),y"]);
-        assert_eq!(split_operands("$12, *+122"), vec!["$12", "*+122"]);
-        assert_eq!(split_operands("a , b"), vec!["a", "b"]);
-        assert_eq!(split_operands("$12,,b"), vec!["$12", "b"]);
+    fn args() {
+        assert_eq!(split_args("$12"), ["$12"]);
+        assert_eq!(split_args("($12,x)"), ["($12,x)"]);
+        assert_eq!(split_args("($12), y"), ["($12)", "y"]);
+        assert_eq!(split_args("$12, *+122"), ["$12", "*+122"]);
+        assert_eq!(split_args("(1+2), $d020"), ["(1+2)", "$d020"]);
+        assert_eq!(split_args(" a , b "), ["a", "b"]);
+        assert_eq!(split_args("\"a, b\", c"), ["\"a, b\"", "c"]);
+        // Empty fields survive; a blank list has none.
+        assert_eq!(split_args("$12,,b"), ["$12", "", "b"]);
+        assert_eq!(split_args(", +1"), ["", "+1"]);
+        assert_eq!(split_args("x,"), ["x", ""]);
+        assert!(split_args("").is_empty());
+        assert!(split_args("  ").is_empty());
+        // Unbalanced input must not panic.
+        assert_eq!(split_args(")),("), ["))", "("]);
+    }
+
+    #[test]
+    fn symbol_names() {
+        assert!(is_symbol_name("loop"));
+        assert!(is_symbol_name("ab"));
+        for reserved in ["a", "A", "equ", "EQU", "Equ"] {
+            assert!(!is_symbol_name(reserved), "{reserved}");
+        }
+        assert!(is_symbol_name("equal"));
+        assert!(!is_symbol_name("1x"));
     }
 }

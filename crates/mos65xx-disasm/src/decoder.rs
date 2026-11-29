@@ -9,8 +9,10 @@
 use mos65xx_core::cpu::Cpu;
 use mos65xx_core::opcodes::{Mode, instruction};
 
-/// One decoded 65xx instruction.
+/// One decoded 65xx instruction. Values come from [`decode`] only, which
+/// keeps `bytes` and `target` consistent with `mode`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Decoded {
     /// Address the instruction was read from.
     pub addr: u32,

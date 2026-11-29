@@ -16,17 +16,17 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let source = String::from_utf8_lossy(text);
-    // `.include` and `.incbin` read whatever file the source names; keep
-    // the fuzzer off the file system.
-    if source.to_ascii_lowercase().contains(".inc") {
-        return;
-    }
     let mut asm = Assembler::new(CPUS[selector as usize % CPUS.len()], 0);
+    // `.include` and `.incbin` are errors now: the fuzzer stays off the
+    // file system, whatever spelling a source finds for them.
+    asm.file_access = false;
     if asm.assemble("fuzz.s", &source).is_ok() {
+        // What assembled has to be writable in every format.
         let runs = &asm.result.runs;
-        let _ = generate_binary(runs);
-        let _ = generate_srecord(runs, "fuzz.s", 0);
-        let _ = generate_intel_hex(runs);
+        let image = generate_binary(runs).expect("binary");
+        assert!(image.len() >= asm.result.byte_count);
+        generate_srecord(runs, "fuzz.s", 0).expect("srecord");
+        generate_intel_hex(runs).expect("intel hex");
     } else {
         assert!(!asm.diags.is_empty(), "failure without a diagnostic");
     }

@@ -1,14 +1,15 @@
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{Parser, ValueEnum};
 use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::{generate_binary, generate_intel_hex, generate_srecord};
+use mos65xx_asm::{MAX_EXPANDED_BYTES, decode_source};
+use mos65xx_cli::{is_dash, parse_address, read_bounded, report, same_file, symbol_table};
 use mos65xx_core::Cpu;
 use mos65xx_core::errors::Severity;
-use mos65xx_core::utils::parse_number;
 
 #[derive(Parser, Debug)]
 #[command(name = "mos65xx-asm", version)]
@@ -57,22 +58,6 @@ enum OutputFormatArg {
     IntelHex,
 }
 
-/// Parses `--origin`. 65xx addresses are 16-bit, so the value must fit.
-fn parse_origin(s: &str) -> Result<u32, String> {
-    match parse_number(s) {
-        Ok(v @ 0..=0xFFFF) => Ok(v as u32),
-        Ok(v) => Err(format!("origin {v} does not fit in 16 bits")),
-        Err(e) => Err(format!("invalid origin '{s}': {e}")),
-    }
-}
-
-/// `-` means stdin/stdout, as documented in the README. Everything else is a
-/// filesystem path — including `./-`, which is the escape hatch for a file
-/// literally named `-`.
-fn is_dash(p: &Path) -> bool {
-    p.as_os_str() == "-"
-}
-
 /// Writes output to a file, or to stdout when the path is `-`.
 fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
     if !is_dash(path) {
@@ -88,18 +73,57 @@ fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
     }
 }
 
-fn output_display(path: &Path) -> String {
-    if is_dash(path) {
-        "<stdout>".to_string()
-    } else {
-        path.display().to_string()
+/// Where the output goes, checked against everything it must not replace.
+fn output_path(args: &Args) -> Result<PathBuf, String> {
+    let reading_stdin = is_dash(&args.input);
+    let output = match &args.output {
+        Some(p) => p.clone(),
+        None if reading_stdin => {
+            return Err(
+                "reading source from stdin requires an explicit -o/--output (use `-o -` for stdout)"
+                    .to_string(),
+            );
+        }
+        None => args.input.with_extension(match args.format {
+            OutputFormatArg::Binary => "bin",
+            OutputFormatArg::Srecord => "srec",
+            OutputFormatArg::IntelHex => "hex",
+        }),
+    };
+    // An assembler that silently replaces its source with the image is a
+    // data-loss trap, most easily sprung by the default name.
+    if !reading_stdin && !is_dash(&output) && same_file(&args.input, &output) {
+        return Err(format!(
+            "the output '{}' would overwrite the source; choose another name with -o",
+            output.display()
+        ));
     }
+    if let Some(sym) = &args.sym {
+        if is_dash(sym) {
+            return Err("--sym takes a file name, not `-`".to_string());
+        }
+        if !reading_stdin && same_file(&args.input, sym) {
+            return Err(format!(
+                "the symbol file '{}' would overwrite the source",
+                sym.display()
+            ));
+        }
+        if !is_dash(&output) && same_file(&output, sym) {
+            return Err(format!(
+                "the symbol file and the output are the same file '{}'",
+                sym.display()
+            ));
+        }
+    }
+    Ok(output)
 }
 
 fn run(args: Args) -> Result<(), String> {
     let cpu = Cpu::parse(&args.cpu)
         .ok_or_else(|| format!("unknown CPU '{}' (known: 6502, 65c02, 6502x)", args.cpu))?;
-    let origin = parse_origin(&args.origin)?;
+    let origin = parse_address(&args.origin).map_err(|e| format!("--origin: {e}"))?;
+    // Everything about the arguments is settled before any input is read.
+    let output_path = output_path(&args)?;
     let reading_stdin = is_dash(&args.input);
     let input_name = if reading_stdin {
         "<stdin>".to_string()
@@ -107,38 +131,22 @@ fn run(args: Args) -> Result<(), String> {
         args.input.to_string_lossy().to_string()
     };
 
-    let source = if reading_stdin {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("{input_name}: cannot read: {e}"))?;
-        buf
-    } else {
-        fs::read_to_string(&args.input).map_err(|e| format!("{input_name}: cannot read: {e}"))?
-    };
+    let source = read_bounded(&args.input, MAX_EXPANDED_BYTES)
+        .and_then(decode_source)
+        .map_err(|e| format!("{input_name}: {e}"))?;
 
-    let mut asm = Assembler::new(cpu, origin);
-    for dir in &args.include_paths {
-        asm.include_paths.push(dir.clone());
-    }
+    let mut asm = Assembler::new(cpu, u32::from(origin));
+    asm.include_paths.clone_from(&args.include_paths);
     if !reading_stdin {
         asm.source_root = args.input.parent().map(Path::to_path_buf);
     }
 
     let _ = asm.assemble(&input_name, &source);
     for diag in &asm.diags {
-        eprintln!("{diag}");
+        report(diag);
     }
-    let errors = asm
-        .diags
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count();
-    let warnings = asm
-        .diags
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .count();
+    let count = |severity| asm.diags.iter().filter(|d| d.severity == severity).count();
+    let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
     if errors > 0 {
         return Err(format!(
             "{input_name}: {errors} error(s), {warnings} warning(s), no output written"
@@ -150,34 +158,9 @@ fn run(args: Args) -> Result<(), String> {
         ));
     }
 
-    let output_path = match args.output.clone() {
-        Some(p) => p,
-        None if reading_stdin => {
-            return Err(
-                "reading source from stdin requires an explicit -o/--output (use `-o -` for stdout)"
-                    .to_string(),
-            );
-        }
-        None => {
-            let mut p = args.input.clone();
-            match args.format {
-                OutputFormatArg::Binary => p.set_extension("bin"),
-                OutputFormatArg::Srecord => p.set_extension("srec"),
-                OutputFormatArg::IntelHex => p.set_extension("hex"),
-            };
-            p
-        }
-    };
-
     let assembled = &asm.result;
-    let Some(start) = assembled
-        .runs
-        .iter()
-        .filter(|r| !r.bytes.is_empty())
-        .map(|r| r.pc)
-        .min()
-    else {
-        return Err(format!("{input_name}: no code generated"));
+    let Some(start) = assembled.runs.iter().map(|r| r.pc).min() else {
+        return Err(format!("{input_name}: the source emits no bytes"));
     };
     let output_data = match args.format {
         OutputFormatArg::Binary => {
@@ -186,7 +169,10 @@ fn run(args: Args) -> Result<(), String> {
         OutputFormatArg::Srecord => {
             // The header record names the module: the file name alone, not
             // the path it was found under.
-            let module = args.input.file_name().unwrap_or_default().to_string_lossy();
+            let module = match args.input.file_name() {
+                Some(name) if !reading_stdin => name.to_string_lossy().to_string(),
+                _ => "stdin".to_string(),
+            };
             generate_srecord(&assembled.runs, &module, start)
                 .map_err(|e| format!("srecord output: {e}"))?
                 .into_bytes()
@@ -197,25 +183,23 @@ fn run(args: Args) -> Result<(), String> {
     };
     write_output(&output_path, &output_data)?;
 
-    eprintln!(
-        "Assembled {} instructions, {} bytes -> {}",
-        assembled.instruction_count,
-        output_data.len(),
-        output_display(&output_path)
-    );
+    let shown = if is_dash(&output_path) {
+        "<stdout>".to_string()
+    } else {
+        output_path.display().to_string()
+    };
+    report(format_args!(
+        "Assembled {} instructions, {} bytes -> {shown}",
+        assembled.instruction_count, assembled.byte_count
+    ));
 
     if let Some(sym_path) = &args.sym {
-        let mut sym_out = format!("; Symbol table for {input_name}\n\n");
-        let mut syms: Vec<_> = assembled.symbols.iter().collect();
-        // Case-insensitive order, ties broken by the exact name, so the
-        // file is stable across runs.
-        syms.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.to_string()));
-        for (name, addr) in syms {
-            sym_out.push_str(&format!("{name:<20} = ${addr:04x}\n"));
-        }
-        fs::write(sym_path, &sym_out)
+        fs::write(sym_path, symbol_table(&assembled.symbols, &input_name))
             .map_err(|e| format!("cannot write symbol table '{}': {}", sym_path.display(), e))?;
-        eprintln!("Symbol table written -> {}", sym_path.display());
+        report(format_args!(
+            "Symbol table written -> {}",
+            sym_path.display()
+        ));
     }
 
     Ok(())
@@ -225,7 +209,7 @@ fn main() {
     let args = Args::parse();
 
     if let Err(e) = run(args) {
-        eprintln!("error: {e}");
+        report(format_args!("error: {e}"));
         process::exit(1);
     }
 }
