@@ -8,12 +8,15 @@ use mos65xx_cli::{
     is_dash, parse_address, parse_symbol_file, read_bounded, report, same_file, write_output,
 };
 use mos65xx_core::Cpu;
+use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::{Disassembler, address};
 
 /// An image cannot be larger than the address space.
 const MAX_IMAGE_BYTES: usize = 0x1_0000;
 /// Far more than a symbol file for 65,536 addresses needs.
 const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
+/// Warnings beyond this many are counted, not listed.
+const MAX_WARNINGS: usize = 100;
 
 #[derive(Parser, Debug)]
 #[command(name = "mos65xx-disasm", version)]
@@ -51,6 +54,41 @@ struct Args {
     /// generated labels and are used for branches to those addresses
     #[arg(long = "symbols", value_name = "FILE")]
     symbols: Vec<PathBuf>,
+
+    /// Follow the control flow from the interrupt vectors the image holds
+    /// and from every --entry; bytes no path reaches are printed as data
+    #[arg(long)]
+    trace: bool,
+
+    /// Trace from this address (implies --trace). On the 65816 the
+    /// register widths there can follow: `$8000:a16:i16`. Repeatable
+    #[arg(long = "entry", value_name = "ADDR[:a16][:i16]")]
+    entries: Vec<String>,
+
+    /// Treat START-END (inclusive) as data, never as code. Repeatable
+    #[arg(long = "data", value_name = "START-END")]
+    data: Vec<String>,
+}
+
+/// An `--entry` value: an address, then `a8`, `a16`, `i8` or `i16` each
+/// after a colon. Widths are 8 bits unless stated.
+fn parse_entry(text: &str, cpu: Cpu) -> Result<(u32, Widths), String> {
+    let mut parts = text.split(':');
+    let addr = parse_address(parts.next().unwrap_or_default())?;
+    let mut widths = Widths::default();
+    for part in parts {
+        if cpu != Cpu::M65816 {
+            return Err(format!("the {cpu} has no register widths to set"));
+        }
+        match part {
+            "a8" => widths.a16 = false,
+            "a16" => widths.a16 = true,
+            "i8" => widths.x16 = false,
+            "i16" => widths.x16 = true,
+            _ => return Err(format!("unknown width '{part}' (known: a8, a16, i8, i16)")),
+        }
+    }
+    Ok((addr, widths))
 }
 
 fn display(path: &Path) -> String {
@@ -108,6 +146,41 @@ fn run(args: Args) -> Result<(), String> {
             })?;
             dis.add_label(entry.addr, &entry.name)
                 .map_err(|e| format!("{name}:{}: {e}", entry.line))?;
+        }
+    }
+
+    for text in &args.data {
+        let (start, end) = text
+            .split_once('-')
+            .ok_or_else(|| format!("--data {text}: expected START-END"))?;
+        let start = parse_address(start).map_err(|e| format!("--data {text}: {e}"))?;
+        let end = parse_address(end).map_err(|e| format!("--data {text}: {e}"))?;
+        dis.add_data(start, end)
+            .map_err(|e| format!("--data {text}: {e}"))?;
+    }
+    if args.trace || !args.entries.is_empty() {
+        // Given entries first: where paths disagree, the first one wins.
+        for text in &args.entries {
+            let (addr, widths) =
+                parse_entry(text, cpu).map_err(|e| format!("--entry {text}: {e}"))?;
+            dis.add_entry(addr, widths)
+                .map_err(|e| format!("--entry {text}: {e}"))?;
+        }
+        if dis.trace_vectors().is_empty() && args.entries.is_empty() {
+            return Err(
+                "--trace: the image holds no interrupt vector to start from; give --entry"
+                    .to_string(),
+            );
+        }
+        let warnings = dis.warnings();
+        for warning in warnings.iter().take(MAX_WARNINGS) {
+            report(format_args!("warning: {warning}"));
+        }
+        if warnings.len() > MAX_WARNINGS {
+            report(format_args!(
+                "warning: {} more warnings are not listed",
+                warnings.len() - MAX_WARNINGS
+            ));
         }
     }
 

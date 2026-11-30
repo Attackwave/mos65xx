@@ -4,6 +4,7 @@
 use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::generate_binary;
 use mos65xx_core::Cpu;
+use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::Disassembler;
 
 const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
@@ -159,6 +160,35 @@ fn pseudo_random_images_with_given_names() {
                 near
             };
             dis.add_label(addr & cpu.max_address(), name).unwrap();
+        }
+        check(&dis, cpu, origin, &image);
+    }
+}
+
+/// Tracing from arbitrary entries with arbitrary widths, with data marked
+/// anywhere: every layout it finds assembles back.
+#[test]
+fn pseudo_random_images_traced() {
+    let mut random = Random(0x6A09_E667_F3BC_C908);
+    for round in 0..800 {
+        let cpu = CPUS[round % CPUS.len()];
+        let len = 1 + (random.next() % 200) as usize;
+        let bank = banks(cpu)[(random.next() % 3) as usize % banks(cpu).len()];
+        let origin = bank | (random.next() % (0x1_0000 - len as u64)) as u32;
+        let image: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut dis = Disassembler::new(image.clone(), origin, cpu).unwrap();
+        for _ in 0..1 + random.next() % 4 {
+            let widths = Widths {
+                a16: random.next().is_multiple_of(2),
+                x16: random.next().is_multiple_of(2),
+            };
+            let at = origin + (random.next() % len as u64) as u32;
+            dis.add_entry(at, widths).unwrap();
+        }
+        if random.next().is_multiple_of(2) {
+            let start = origin + (random.next() % len as u64) as u32;
+            let end = (start + (random.next() % 8) as u32).min(cpu.max_address());
+            dis.add_data(start, end).unwrap();
         }
         check(&dis, cpu, origin, &image);
     }

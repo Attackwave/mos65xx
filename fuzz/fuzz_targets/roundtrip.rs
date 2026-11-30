@@ -7,6 +7,7 @@ use libfuzzer_sys::fuzz_target;
 use mos65xx_asm::assembler::Assembler;
 use mos65xx_asm::output::generate_binary;
 use mos65xx_core::Cpu;
+use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::Disassembler;
 
 const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
@@ -47,6 +48,17 @@ fuzz_target!(|data: &[u8]| {
         let near = u32::from(low.wrapping_add(place % 0x0140));
         let addr = if place >> 12 == 0 { near } else { bank | near };
         dis.add_label(addr, name).expect("distinct valid names");
+    }
+    if selector & 0x80 != 0 {
+        // Tracing from the origin and the vectors, with widths from the
+        // selector.
+        let widths = Widths {
+            a16: selector & 0x20 != 0,
+            x16: selector & 0x40 != 0,
+        };
+        dis.add_entry(origin, widths)
+            .expect("the origin lies in the image");
+        dis.trace_vectors();
     }
     let source = dis.source();
 
