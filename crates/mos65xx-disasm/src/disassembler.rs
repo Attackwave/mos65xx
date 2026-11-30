@@ -16,7 +16,8 @@
 //! printed as `.byte` data. What tracing cannot see stays data as well:
 //! targets of jumps through memory (`JMP ($1234)`, jump tables, an address
 //! pushed for `RTS`), code that a call returns behind its inline data, and
-//! code entered only from another image. More entries cover such places;
+//! code entered only from another image. More entries cover such places,
+//! and [`Disassembler::add_table`] reads them from a table of pointers;
 //! [`Disassembler::add_data`] marks data that a path would otherwise run
 //! into, in either mode.
 //!
@@ -328,6 +329,52 @@ impl Disassembler {
         self.traced = true;
         self.entries.push((addr, widths));
         Ok(())
+    }
+
+    /// Mark `start..=end` as a table of code pointers: the range becomes
+    /// data, and every pointer in it whose target lies in the image an
+    /// entry with `widths` (the 65816 only). A pointer has two bytes, an
+    /// address in the bank of the image, or three with `long`, low byte
+    /// first. The pointers lie at `start`, `start + 2` (or `+ 3`) and so
+    /// on; those the image does not hold in full are skipped.
+    /// Switches to tracing mode and returns the number of entries added.
+    pub fn add_table(
+        &mut self,
+        start: u32,
+        end: u32,
+        long: bool,
+        widths: Widths,
+    ) -> Result<usize, Error> {
+        self.add_data(start, end)?;
+        self.traced = true;
+        let widths = if self.cpu == Cpu::M65816 {
+            widths
+        } else {
+            Widths::default()
+        };
+        let size: u32 = if long { 3 } else { 2 };
+        let bank = self.origin & !0xFFFF;
+        let mut added = 0;
+        let Some(last) = (self.origin + self.data.len() as u32).checked_sub(1) else {
+            return Ok(0);
+        };
+        let last = end.min(last);
+        // The first pointer that starts in the image.
+        let mut at = start + self.origin.saturating_sub(start).div_ceil(size) * size;
+        while at + size - 1 <= last {
+            let off = (at - self.origin) as usize;
+            let value = self.data[off..off + size as usize]
+                .iter()
+                .rev()
+                .fold(0, |value, byte| value << 8 | u32::from(*byte));
+            let target = if long { value } else { bank | value };
+            if self.offset(target).is_some() {
+                self.entries.push((target, widths));
+                added += 1;
+            }
+            at += size;
+        }
+        Ok(added)
     }
 
     /// Switch to tracing mode and add the interrupt vectors of bank zero
@@ -1101,5 +1148,36 @@ L0809:
             d.add_entry(0x805, Widths::default()),
             Err(Error::OutsideImage(0x805))
         );
+    }
+
+    #[test]
+    fn tables_of_pointers_are_entries() {
+        // RTS; NOP; RTS; then a word table at $018003 to the first RTS,
+        // to the NOP and out of the image, and a long table at $018009 to
+        // the NOP, out of the image, and a pointer the image end cuts.
+        let data = [
+            0x60, 0xEA, 0x60, 0x00, 0x80, 0x01, 0x80, 0x00, 0x90, 0x01, 0x80, 0x01, 0x00, 0x00,
+            0x02, 0x05, 0x80,
+        ];
+        let mut d = dis(&data, 0x01_8000, Cpu::M65816);
+        let none = Widths::default();
+        assert_eq!(d.add_table(0x01_8003, 0x01_8008, false, none), Ok(2));
+        assert_eq!(d.add_table(0x01_8009, 0x01_80FF, true, none), Ok(1));
+        assert!(d.warnings().is_empty());
+        assert_eq!(
+            texts(&d),
+            [
+                "rts",
+                "nop",
+                "rts",
+                ".byte $00,$80,$01,$80,$00,$90,$01,$80",
+                ".byte $01,$00,$00,$02,$05,$80"
+            ]
+        );
+        // A table that starts before the image: its pointers stay aligned
+        // to its start, and the first one in the image is at $018000.
+        let mut d = dis(&[0x02, 0x80, 0x60], 0x01_8000, Cpu::M65816);
+        assert_eq!(d.add_table(0x01_7FFE, 0x01_8001, false, none), Ok(1));
+        assert_eq!(texts(&d), [".byte $02,$80", "rts"]);
     }
 }
