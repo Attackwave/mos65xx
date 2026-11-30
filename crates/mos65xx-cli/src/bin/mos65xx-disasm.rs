@@ -9,12 +9,15 @@ use mos65xx_cli::{
 };
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
-use mos65xx_disasm::disassembler::{Disassembler, address};
+use mos65xx_disasm::disassembler::{DisassembledLine, Disassembler, Error, Warning, address};
+use mos65xx_disasm::rom::{MAX_ROM_BYTES, Mapping, Rom};
 
 /// An image cannot be larger than the address space.
 const MAX_IMAGE_BYTES: usize = 0x1_0000;
 /// Far more than a symbol file for 65,536 addresses needs.
 const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
+/// The copier header some ROM dumps start with.
+const COPIER_HEADER_BYTES: usize = 512;
 /// Warnings beyond this many are counted, not listed.
 const MAX_WARNINGS: usize = 100;
 
@@ -31,12 +34,20 @@ struct Args {
 
     /// Address of the first byte ($hex, 0xhex or decimal; with a bank byte
     /// on the 65816)
-    #[arg(short, long, default_value = "0")]
+    #[arg(short, long, default_value = "0", conflicts_with = "map")]
     address: String,
 
-    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x, 65816)
-    #[arg(short, long, default_value = "6502")]
-    cpu: String,
+    /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x, 65816;
+    /// default 6502, with --map 65816)
+    #[arg(short, long)]
+    cpu: Option<String>,
+
+    /// Read the input as a whole 65816 cartridge ROM placed by this
+    /// mapping (lorom, hirom), traced across its banks. A 512-byte copier
+    /// header is skipped. --source writes one file per bank into the
+    /// directory -o names
+    #[arg(long, value_name = "MAPPING")]
+    map: Option<String>,
 
     /// Show raw bytes before each instruction
     #[arg(short = 'r', long, conflicts_with = "source")]
@@ -75,6 +86,55 @@ struct Args {
     #[arg(long = "table", value_name = "START-END[:long][:a16][:i16]")]
     tables: Vec<String>,
 }
+
+/// What a run disassembles: one image, or a ROM of several.
+trait Target {
+    fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error>;
+    fn add_data(&mut self, start: u32, end: u32) -> Result<(), Error>;
+    fn add_entry(&mut self, addr: u32, widths: Widths) -> Result<(), Error>;
+    fn add_table(
+        &mut self,
+        start: u32,
+        end: u32,
+        long: bool,
+        widths: Widths,
+    ) -> Result<usize, Error>;
+    fn trace_vectors(&mut self) -> Vec<u32>;
+    fn warnings(&self) -> Vec<Warning>;
+}
+
+macro_rules! target {
+    ($type:ty) => {
+        impl Target for $type {
+            fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error> {
+                <$type>::add_label(self, addr, name)
+            }
+            fn add_data(&mut self, start: u32, end: u32) -> Result<(), Error> {
+                <$type>::add_data(self, start, end)
+            }
+            fn add_entry(&mut self, addr: u32, widths: Widths) -> Result<(), Error> {
+                <$type>::add_entry(self, addr, widths)
+            }
+            fn add_table(
+                &mut self,
+                start: u32,
+                end: u32,
+                long: bool,
+                widths: Widths,
+            ) -> Result<usize, Error> {
+                <$type>::add_table(self, start, end, long, widths)
+            }
+            fn trace_vectors(&mut self) -> Vec<u32> {
+                <$type>::trace_vectors(self)
+            }
+            fn warnings(&self) -> Vec<Warning> {
+                <$type>::warnings(self)
+            }
+        }
+    };
+}
+target!(Disassembler);
+target!(Rom);
 
 /// An `--entry` value: an address, then `a8`, `a16`, `i8` or `i16` each
 /// after a colon. Widths are 8 bits unless stated.
@@ -130,12 +190,21 @@ fn display(path: &Path) -> String {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let cpu = Cpu::parse(&args.cpu).ok_or_else(|| {
-        format!(
-            "unknown CPU '{}' (known: 6502, 65c02, 6502x, 65816)",
-            args.cpu
-        )
-    })?;
+    let mapping = match args.map.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None => None,
+        Some("lorom") => Some(Mapping::LoRom),
+        Some("hirom") => Some(Mapping::HiRom),
+        Some(other) => return Err(format!("unknown mapping '{other}' (known: lorom, hirom)")),
+    };
+    let default_cpu = if mapping.is_some() { "65816" } else { "6502" };
+    let cpu_name = args.cpu.as_deref().unwrap_or(default_cpu);
+    let cpu = Cpu::parse(cpu_name)
+        .ok_or_else(|| format!("unknown CPU '{cpu_name}' (known: 6502, 65c02, 6502x, 65816)"))?;
+    if mapping.is_some() && cpu != Cpu::M65816 {
+        return Err(format!(
+            "--map: a cartridge ROM is for the 65816, not the {cpu}"
+        ));
+    }
     let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
     // Checked before any input is read: the output must not replace a file
     // this run reads, stdin included when a file was redirected into it.
@@ -144,23 +213,95 @@ fn run(args: Args) -> Result<(), String> {
         return Err("stdin (`-`) can be read for one input only".to_string());
     }
     let output = args.output.as_deref().unwrap_or(Path::new("-"));
-    if !is_dash(output)
-        && let Some(clash) = inputs.iter().find(|p| same_file(p, output))
+    let per_bank = mapping.is_some() && args.source;
+    if per_bank && is_dash(output) {
+        return Err("--map with --source writes one file per bank: give -o DIRECTORY".to_string());
+    }
+    let clash = |output: &Path| match inputs
+        .iter()
+        .find(|p| !is_dash(output) && same_file(p, output))
     {
-        return Err(format!(
+        Some(input) => Err(format!(
             "the output '{}' would overwrite the input '{}'",
             output.display(),
-            display(clash)
-        ));
+            display(input)
+        )),
+        None => Ok(()),
+    };
+    if !per_bank {
+        clash(output)?;
     }
 
     let input = display(&args.input);
-    let data = read_bounded(&args.input, MAX_IMAGE_BYTES).map_err(|e| format!("{input}: {e}"))?;
+    let limit = match mapping {
+        Some(_) => MAX_ROM_BYTES + COPIER_HEADER_BYTES,
+        None => MAX_IMAGE_BYTES,
+    };
+    let mut data = read_bounded(&args.input, limit).map_err(|e| format!("{input}: {e}"))?;
     if data.is_empty() {
         return Err(format!("empty input: {input}"));
     }
-    let mut dis = Disassembler::new(data, start_addr, cpu).map_err(|e| format!("{input}: {e}"))?;
+    let mut subject = match mapping {
+        Some(mapping) => {
+            // A ROM is a multiple of 1K; a copier puts 512 bytes before it.
+            if data.len() % 1024 == COPIER_HEADER_BYTES {
+                data.drain(..COPIER_HEADER_BYTES);
+            }
+            Subject::Rom(Rom::new(&data, mapping).map_err(|e| format!("{input}: {e}"))?)
+        }
+        None => Subject::Image(
+            Disassembler::new(data, start_addr, cpu).map_err(|e| format!("{input}: {e}"))?,
+        ),
+    };
+    let target: &mut dyn Target = match &mut subject {
+        Subject::Image(image) => image,
+        Subject::Rom(rom) => rom,
+    };
+    configure(target, &args, cpu)?;
 
+    // The whole text is made before anything is written, and written so
+    // that a failure leaves an existing output file as it was.
+    match &subject {
+        Subject::Rom(rom) if per_bank => {
+            let names: Vec<PathBuf> = rom
+                .origins()
+                .iter()
+                .map(|origin| output.join(format!("bank_{:02x}.s", origin >> 16)))
+                .collect();
+            for name in &names {
+                clash(name)?;
+            }
+            std::fs::create_dir_all(output)
+                .map_err(|e| format!("{}: cannot create: {e}", output.display()))?;
+            for (name, source) in names.iter().zip(rom.sources()) {
+                write_output(name, source.as_bytes())?;
+            }
+            Ok(())
+        }
+        Subject::Rom(rom) => write_output(
+            output,
+            listing(&rom.disassemble(), &[], args.raw).as_bytes(),
+        ),
+        Subject::Image(image) if args.source => write_output(output, image.source().as_bytes()),
+        Subject::Image(image) => {
+            let lines = image.disassemble();
+            // A name that falls on no line still appears in operands; say
+            // where it points.
+            let unplaced = image.unplaced_labels(&lines);
+            write_output(output, listing(&lines, &unplaced, args.raw).as_bytes())
+        }
+    }
+}
+
+/// What a run disassembles.
+enum Subject {
+    Image(Disassembler),
+    Rom(Rom),
+}
+
+/// Apply the symbol files, data ranges, entries and tables of `args`, and
+/// report what tracing finds questionable.
+fn configure(target: &mut dyn Target, args: &Args, cpu: Cpu) -> Result<(), String> {
     for path in &args.symbols {
         let name = display(path);
         let text = read_bounded(path, MAX_SYMBOL_FILE_BYTES)
@@ -174,85 +315,81 @@ fn run(args: Args) -> Result<(), String> {
                     bad.line, bad.text
                 )
             })?;
-            dis.add_label(entry.addr, &entry.name)
+            target
+                .add_label(entry.addr, &entry.name)
                 .map_err(|e| format!("{name}:{}: {e}", entry.line))?;
         }
     }
 
     for text in &args.data {
         let (start, end) = parse_range(text).map_err(|e| format!("--data {text}: {e}"))?;
-        dis.add_data(start, end)
+        target
+            .add_data(start, end)
             .map_err(|e| format!("--data {text}: {e}"))?;
     }
-    if args.trace || !args.entries.is_empty() || !args.tables.is_empty() {
-        // Given entries first, then tables, then vectors: where paths
-        // disagree, the first one wins.
-        for text in &args.entries {
-            let (addr, widths) =
-                parse_entry(text, cpu).map_err(|e| format!("--entry {text}: {e}"))?;
-            dis.add_entry(addr, widths)
-                .map_err(|e| format!("--entry {text}: {e}"))?;
-        }
-        let mut from_tables = 0;
-        for text in &args.tables {
-            let (start, end, long, widths) =
-                parse_table(text, cpu).map_err(|e| format!("--table {text}: {e}"))?;
-            let added = dis
-                .add_table(start, end, long, widths)
-                .map_err(|e| format!("--table {text}: {e}"))?;
-            if added == 0 {
-                report(format_args!(
-                    "warning: --table {text}: no pointer leads into the image"
-                ));
-            }
-            from_tables += added;
-        }
-        if dis.trace_vectors().is_empty() && args.entries.is_empty() && from_tables == 0 {
-            return Err(
-                "--trace: the image holds no interrupt vector to start from; give --entry"
-                    .to_string(),
-            );
-        }
-        let warnings = dis.warnings();
-        for warning in warnings.iter().take(MAX_WARNINGS) {
-            report(format_args!("warning: {warning}"));
-        }
-        if warnings.len() > MAX_WARNINGS {
+    if !(args.trace || !args.entries.is_empty() || !args.tables.is_empty()) {
+        return Ok(());
+    }
+    // Given entries first, then tables, then vectors: where paths
+    // disagree, the first one wins.
+    for text in &args.entries {
+        let (addr, widths) = parse_entry(text, cpu).map_err(|e| format!("--entry {text}: {e}"))?;
+        target
+            .add_entry(addr, widths)
+            .map_err(|e| format!("--entry {text}: {e}"))?;
+    }
+    let mut from_tables = 0;
+    for text in &args.tables {
+        let (start, end, long, widths) =
+            parse_table(text, cpu).map_err(|e| format!("--table {text}: {e}"))?;
+        let added = target
+            .add_table(start, end, long, widths)
+            .map_err(|e| format!("--table {text}: {e}"))?;
+        if added == 0 {
             report(format_args!(
-                "warning: {} more warnings are not listed",
-                warnings.len() - MAX_WARNINGS
+                "warning: --table {text}: no pointer leads into the image"
             ));
         }
+        from_tables += added;
     }
+    if target.trace_vectors().is_empty() && args.entries.is_empty() && from_tables == 0 {
+        return Err(
+            "--trace: the image holds no interrupt vector to start from; give --entry".to_string(),
+        );
+    }
+    let warnings = target.warnings();
+    for warning in warnings.iter().take(MAX_WARNINGS) {
+        report(format_args!("warning: {warning}"));
+    }
+    if warnings.len() > MAX_WARNINGS {
+        report(format_args!(
+            "warning: {} more warnings are not listed",
+            warnings.len() - MAX_WARNINGS
+        ));
+    }
+    Ok(())
+}
 
-    // The whole text is made before anything is written, and written so
-    // that a failure leaves an existing output file as it was.
-    let text = if args.source {
-        dis.source()
-    } else {
-        let mut out = String::new();
-        let lines = dis.disassemble();
-        // A name that falls on no line still appears in operands; say
-        // where it points.
-        for (addr, name) in dis.unplaced_labels(&lines) {
-            let _ = writeln!(out, "{name} = {}", address(addr));
+/// The listing of `lines`, after an equate for each name in `unplaced`.
+fn listing(lines: &[DisassembledLine], unplaced: &[(u32, &str)], raw: bool) -> String {
+    let mut out = String::new();
+    for (addr, name) in unplaced {
+        let _ = writeln!(out, "{name} = {}", address(*addr));
+    }
+    for line in lines {
+        if let Some(label) = &line.label {
+            let _ = writeln!(out, "{label}:");
         }
-        for line in &lines {
-            if let Some(label) = &line.label {
-                let _ = writeln!(out, "{label}:");
-            }
-            // Four hex digits, or six in a bank other than zero.
-            let at = &address(line.address)[1..];
-            if args.raw {
-                let hex: String = line.raw_bytes.iter().map(|b| format!(" {b:02x}")).collect();
-                let _ = writeln!(out, "{at}:{hex}  {}", line.text);
-            } else {
-                let _ = writeln!(out, "{at}:  {}", line.text);
-            }
+        // Four hex digits, or six in a bank other than zero.
+        let at = &address(line.address)[1..];
+        if raw {
+            let hex: String = line.raw_bytes.iter().map(|b| format!(" {b:02x}")).collect();
+            let _ = writeln!(out, "{at}:{hex}  {}", line.text);
+        } else {
+            let _ = writeln!(out, "{at}:  {}", line.text);
         }
-        out
-    };
-    write_output(output, text.as_bytes())
+    }
+    out
 }
 
 fn main() {

@@ -83,6 +83,9 @@ pub enum Error {
     TooManyNames,
     /// An entry point outside the image.
     OutsideImage(u32),
+    /// A ROM of this many bytes: none, or more than
+    /// [`crate::rom::MAX_ROM_BYTES`].
+    RomSize(usize),
     /// A data range whose end lies before its start.
     EmptyRange { start: u32, end: u32 },
 }
@@ -111,6 +114,11 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNames => write!(f, "more than {MAX_NAMES} addresses are given a name"),
             Error::OutsideImage(a) => write!(f, "the entry {} lies outside the image", address(*a)),
+            Error::RomSize(len) => write!(
+                f,
+                "a ROM of {len} bytes is not one of 1 to {} bytes",
+                crate::rom::MAX_ROM_BYTES
+            ),
             Error::EmptyRange { start, end } => write!(
                 f,
                 "the range {}-{} ends before it starts",
@@ -383,29 +391,9 @@ impl Disassembler {
     /// Returns the addresses added.
     pub fn trace_vectors(&mut self) -> Vec<u32> {
         self.traced = true;
-        let (table, first): (&[u32], u32) = if self.cpu == Cpu::M65816 {
-            // Native COP, BRK, ABORT, NMI, IRQ; emulation COP, ABORT, NMI,
-            // RESET, IRQ/BRK.
-            (
-                &[
-                    0xFFE4, 0xFFE6, 0xFFE8, 0xFFEA, 0xFFEE, 0xFFF4, 0xFFF8, 0xFFFA, 0xFFFC, 0xFFFE,
-                ],
-                0xFFE0,
-            )
-        } else {
-            (&[0xFFFA, 0xFFFC, 0xFFFE], 0xFFFA)
-        };
-        let mut added = Vec::new();
-        for &vector in table {
-            let (Some(low), Some(high)) = (self.offset(vector), self.offset(vector + 1)) else {
-                continue;
-            };
-            let target = u32::from(u16::from_le_bytes([self.data[low], self.data[high]]));
-            if target < first && self.offset(target).is_some() && !added.contains(&target) {
-                self.entries.push((target, Widths::default()));
-                added.push(target);
-            }
-        }
+        let added = vector_targets(self.cpu, |addr| self.offset(addr).map(|off| self.data[off]));
+        self.entries
+            .extend(added.iter().map(|&target| (target, Widths::default())));
         added
     }
 
@@ -423,20 +411,42 @@ impl Disassembler {
 
     /// Where instructions start, and with which widths.
     fn layout(&self) -> Layout {
+        let marked = self.marked();
+        if self.traced {
+            let segment = Segment {
+                data: &self.data,
+                origin: self.origin,
+                marked,
+            };
+            let resolve = |addr| self.offset(addr).map(|off| (0, off));
+            trace(self.cpu, &[segment], &self.entries, resolve).remove(0)
+        } else {
+            self.linear(&marked)
+        }
+    }
+
+    /// Which bytes of the image are marked as data.
+    pub(crate) fn marked(&self) -> Vec<bool> {
         let len = self.data.len();
         let mut marked = vec![false; len];
+        let Some(last) = (self.origin + len as u32).checked_sub(1) else {
+            return marked;
+        };
         for &(start, end) in &self.marked {
-            let last = self.origin + len as u32 - 1;
             let (start, end) = (start.max(self.origin), end.min(last));
             if start <= end {
                 marked[(start - self.origin) as usize..=(end - self.origin) as usize].fill(true);
             }
         }
-        if self.traced {
-            self.trace(&marked)
-        } else {
-            self.linear(&marked)
-        }
+        marked
+    }
+
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub(crate) fn origin(&self) -> u32 {
+        self.origin
     }
 
     /// Decode every byte that is not marked as data, in the order of the
@@ -466,84 +476,19 @@ impl Disassembler {
         }
     }
 
-    /// Follow the control flow from the entries. Every byte no path
-    /// reaches stays data. The first path to reach a byte decides how it
-    /// is decoded; the work list runs depth first, so the order of the
-    /// entries and the fall-through before the branch target decide.
-    fn trace(&self, marked: &[bool]) -> Layout {
-        let len = self.data.len();
-        let mut starts: Vec<Option<Widths>> = vec![None; len];
-        let mut code = vec![false; len];
-        // Entries are named like targets.
-        let mut targets: Vec<u32> = self.entries.iter().map(|&(addr, _)| addr).collect();
-        let mut warnings = Vec::new();
-        let mut work: Vec<(u32, Widths)> = self.entries.iter().rev().copied().collect();
-        // Every step either ends a path or claims bytes no step claimed
-        // before, and pushes at most two more: the loop is bounded by the
-        // size of the image.
-        while let Some((addr, widths)) = work.pop() {
-            // A path that leaves the image is not followed.
-            let Some(off) = self.offset(addr) else {
-                continue;
-            };
-            if let Some(kept) = starts[off] {
-                if kept != widths {
-                    warnings.push(Warning::WidthConflict {
-                        address: addr,
-                        kept,
-                        other: widths,
-                    });
-                }
-                continue;
-            }
-            let Some(d) = decode(&self.data, off, addr, self.cpu, widths) else {
-                warnings.push(if marked[off] {
-                    Warning::IntoData { address: addr }
-                } else if code[off] {
-                    Warning::Overlap { address: addr }
-                } else {
-                    Warning::Undefined { address: addr }
-                });
-                continue;
-            };
-            let end = off + d.bytes.len();
-            if marked[off..end].contains(&true) {
-                warnings.push(Warning::IntoData { address: addr });
-                continue;
-            }
-            if code[off..end].contains(&true) {
-                warnings.push(Warning::Overlap { address: addr });
-                continue;
-            }
-            starts[off] = Some(widths);
-            code[off..end].fill(true);
-            let next = widths_after(&d, widths);
-            let (target, falls_through) = flow(&d);
-            if let Some(target) = target {
-                targets.push(target);
-                work.push((target, next));
-            }
-            if falls_through {
-                work.push((addr + d.bytes.len() as u32, next));
-            }
-        }
-        warnings.sort_by_key(Warning::address);
-        warnings.dedup_by_key(|w| w.address());
-        Layout {
-            starts,
-            targets,
-            warnings,
-        }
-    }
-
     /// Disassemble the whole image, from `origin` to the end of `data`:
     /// linearly, or in tracing mode along the control flow.
     pub fn disassemble(&self) -> Vec<DisassembledLine> {
+        self.disassemble_with(self.layout())
+    }
+
+    /// The lines of the image laid out as `layout` says.
+    pub(crate) fn disassemble_with(&self, layout: Layout) -> Vec<DisassembledLine> {
         let Layout {
             starts,
             mut targets,
             ..
-        } = self.layout();
+        } = layout;
         let len = self.data.len();
         let decode_at = |off: usize| {
             let widths = starts[off]?;
@@ -674,7 +619,12 @@ impl Disassembler {
     /// Assembling the result for the same CPU level reproduces the image
     /// byte for byte, at the same address.
     pub fn source(&self) -> String {
-        let lines = self.disassemble();
+        self.source_with(self.layout())
+    }
+
+    /// The source of the image laid out as `layout` says.
+    pub(crate) fn source_with(&self, layout: Layout) -> String {
+        let lines = self.disassemble_with(layout);
         let mut out = format!(".org {}\n", address(self.origin));
         for (addr, name) in self.unplaced_labels(&lines) {
             let _ = writeln!(out, "{name} = {}", address(addr));
@@ -703,10 +653,10 @@ const DATA_PER_LINE: usize = 8;
 
 /// The instruction starts of an image with the widths they are decoded
 /// with, the flow targets tracing found, and its warnings.
-struct Layout {
+pub(crate) struct Layout {
     starts: Vec<Option<Widths>>,
     targets: Vec<u32>,
-    warnings: Vec<Warning>,
+    pub warnings: Vec<Warning>,
 }
 
 /// The register widths after `d`, which started with `widths`.
@@ -716,6 +666,135 @@ fn widths_after(d: &Decoded, widths: Widths) -> Widths {
         "sep" => widths.after(true, d.bytes[1]),
         _ => widths,
     }
+}
+
+/// The targets of the interrupt vectors of bank zero that `read` holds,
+/// each once, in the order of the vectors: those that point to a byte
+/// `read` holds and not into the vector table.
+pub(crate) fn vector_targets(cpu: Cpu, read: impl Fn(u32) -> Option<u8>) -> Vec<u32> {
+    let (table, first): (&[u32], u32) = if cpu == Cpu::M65816 {
+        // Native COP, BRK, ABORT, NMI, IRQ; emulation COP, ABORT, NMI,
+        // RESET, IRQ/BRK.
+        (
+            &[
+                0xFFE4, 0xFFE6, 0xFFE8, 0xFFEA, 0xFFEE, 0xFFF4, 0xFFF8, 0xFFFA, 0xFFFC, 0xFFFE,
+            ],
+            0xFFE0,
+        )
+    } else {
+        (&[0xFFFA, 0xFFFC, 0xFFFE], 0xFFFA)
+    };
+    let mut targets = Vec::new();
+    for &vector in table {
+        let (Some(low), Some(high)) = (read(vector), read(vector + 1)) else {
+            continue;
+        };
+        let target = u32::from(u16::from_le_bytes([low, high]));
+        if target < first && read(target).is_some() && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// An image that tracing covers, alone or among others.
+pub(crate) struct Segment<'a> {
+    pub data: &'a [u8],
+    pub origin: u32,
+    /// Which bytes are marked as data.
+    pub marked: Vec<bool>,
+}
+
+/// Follow the control flow from `entries` through `segments`, which
+/// `resolve` maps addresses to: a segment and an offset in it, or none
+/// for an address no segment holds. Returns a layout for each segment,
+/// in which every byte no path reaches stays data.
+///
+/// The first path to reach a byte decides how it is decoded; the work
+/// list runs depth first, so the order of the entries and the
+/// fall-through before the branch target decide. An instruction is
+/// decoded at the address it is reached by, so a jump keeps the bank the
+/// code runs in when a segment can be reached through several banks;
+/// labels and warnings take the address of the segment.
+pub(crate) fn trace(
+    cpu: Cpu,
+    segments: &[Segment],
+    entries: &[(u32, Widths)],
+    resolve: impl Fn(u32) -> Option<(usize, usize)>,
+) -> Vec<Layout> {
+    let mut layouts: Vec<Layout> = segments
+        .iter()
+        .map(|s| Layout {
+            starts: vec![None; s.data.len()],
+            targets: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    let mut code: Vec<Vec<bool>> = segments.iter().map(|s| vec![false; s.data.len()]).collect();
+    // Entries and targets are named; a fall-through is not.
+    let mut work: Vec<(u32, Widths, bool)> =
+        entries.iter().rev().map(|&(a, w)| (a, w, true)).collect();
+    // Every step either ends a path or claims bytes no step claimed
+    // before, and pushes at most two more: the loop is bounded by the
+    // size of the segments.
+    while let Some((addr, widths, named)) = work.pop() {
+        // A path that leaves the segments is not followed.
+        let Some((s, off)) = resolve(addr) else {
+            continue;
+        };
+        let (segment, layout, code) = (&segments[s], &mut layouts[s], &mut code[s]);
+        let at = segment.origin + off as u32;
+        if named {
+            layout.targets.push(at);
+        }
+        let warnings = &mut layout.warnings;
+        if let Some(kept) = layout.starts[off] {
+            if kept != widths {
+                warnings.push(Warning::WidthConflict {
+                    address: at,
+                    kept,
+                    other: widths,
+                });
+            }
+            continue;
+        }
+        let Some(d) = decode(segment.data, off, addr, cpu, widths) else {
+            warnings.push(if segment.marked[off] {
+                Warning::IntoData { address: at }
+            } else if code[off] {
+                Warning::Overlap { address: at }
+            } else {
+                Warning::Undefined { address: at }
+            });
+            continue;
+        };
+        let end = off + d.bytes.len();
+        if segment.marked[off..end].contains(&true) {
+            warnings.push(Warning::IntoData { address: at });
+            continue;
+        }
+        if code[off..end].contains(&true) {
+            warnings.push(Warning::Overlap { address: at });
+            continue;
+        }
+        layout.starts[off] = Some(widths);
+        code[off..end].fill(true);
+        let next = widths_after(&d, widths);
+        let (target, falls_through) = flow(&d);
+        if let Some(target) = target {
+            work.push((target, next, true));
+        }
+        if falls_through {
+            // The program counter wraps within its bank.
+            let low = (addr as u16).wrapping_add(d.bytes.len() as u16);
+            work.push((addr & !0xFFFF | u32::from(low), next, false));
+        }
+    }
+    for layout in &mut layouts {
+        layout.warnings.sort_by_key(Warning::address);
+        layout.warnings.dedup_by_key(|w| w.address());
+    }
+    layouts
 }
 
 /// Where execution goes after `d`: the target it may jump to, and

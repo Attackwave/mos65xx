@@ -303,7 +303,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `input` | Binary image to disassemble; `-` reads stdin |
 | `-o, --output FILE` | Output file; default and `-`: stdout |
 | `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`); with a bank byte on the 65C816 |
-| `-c, --cpu NAME` | CPU level (default `6502`) |
+| `-c, --cpu NAME` | CPU level (default `6502`; with `--map` `65816`, the only level it takes) |
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
 | `--source` | Emit assembler source instead of a listing |
 | `--symbols FILE` | Symbol file, repeatable (see below) |
@@ -311,6 +311,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `--entry ADDR[:a16][:i16]` | Trace from this address, repeatable; implies `--trace`. On the 65C816 the register widths there can follow (`a8`, `a16`, `i8`, `i16`; 8 bits unless stated) |
 | `--data START-END` | Treat the inclusive range as data, repeatable; in either mode |
 | `--table START-END[:long][:a16][:i16]` | Treat the inclusive range as a table of code pointers and trace from each, repeatable; implies `--trace` |
+| `--map lorom\|hirom` | Read the input as a whole 65C816 cartridge ROM; conflicts with `-a` (see below) |
 
 ### Linear and tracing mode
 
@@ -327,7 +328,7 @@ What tracing cannot see stays data, and needs an `--entry` or a `--table` to bec
 
 - targets of jumps through memory: `jmp ($1234)`, `jmp ($1234,x)`, jump tables, an address pushed for `rts` or `rtl`;
 - code behind data that a called routine skips on return (`jsr print` followed by its text): there the path runs on into the data, which `--data` prevents;
-- code entered only from another image, such as another bank.
+- code entered only from another image, such as another bank, unless the whole ROM is read with `--map`.
 
 A table of code pointers, as a dispatcher reads it for `jmp ($1234,x)` or behind a call, is given with `--table START-END`. Its pointers are two bytes each, low byte first, an address in the bank of the image; with `:long` they are three bytes and carry their own bank. The range is printed as data and every pointer into the image becomes an entry, with the widths given as for `--entry`. A table without any such pointer gets a warning. A table behind a call is still where the path after the call runs into, which the warning for marked data then reports.
 
@@ -339,9 +340,30 @@ Branch targets that fall on a decoded line or at the start of data get a generat
 
 ### The 65C816
 
-An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses in a bank above zero are printed with it, six digits; in bank zero they have four. A ROM larger than 64K has to be cut into its banks first.
+An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses in a bank above zero are printed with it, six digits; in bank zero they have four. A whole cartridge ROM is read with `--map` (see below).
 
 The length of an immediate operand depends on register widths that only the running program knows. In linear mode the disassembler assumes 8-bit registers at the first byte and follows every `rep` and `sep` in the order of the image, not in the order of execution. Where code is entered with other widths than the lines above it left, the instructions there are decoded wrongly until the decoding falls back into step; the listing shows this as implausible instructions, and nothing marks it. Tracing mode follows the widths along the paths instead and warns where they disagree (see above). In `--source` mode the assumed widths are written out as `.a8`/`.a16`/`.i8`/`.i16` wherever they change, so the source still assembles back to the image.
+
+### Cartridge ROMs
+
+`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. The mapping cuts the ROM into the pieces the cartridge places in the address space:
+
+| Mapping | Pieces | Mirrors that reach them |
+|---------|--------|-------------------------|
+| `lorom` | 32K at `$8000`–`$FFFF` of banks `$00`–`$7D`, then `$FE`, `$FF` | banks `$80`–`$FF` |
+| `hirom` | 64K banks from `$C0` | banks `$40`–`$7D`, and the upper halves of `$00`–`$3F` and `$80`–`$BF` |
+
+Banks `$7E` and `$7F` are work RAM; other mappings and extension chips are not supported.
+
+Each piece is disassembled as an image of its own, at the address of its first byte. Tracing runs across all of them: a `jsl` or `jml` into another bank, a long pointer of a `--table`, or a jump within a mirror bank continues in the piece the mapping places there, with the register widths of the caller. An instruction is decoded at the address it is reached by, so `jmp $9000` in code running in bank `$80` goes to `$80:9000`. Labels and warnings use the address of the piece, as do `--symbols` and `--data`; `--entry` and `--table` take any address the mapping places in the ROM. A name for an address outside the ROM is not needed for any line and is dropped.
+
+With `--source`, `-o` names a directory, created if missing, that receives one file per piece, `bank_00.s`, `bank_01.s` and so on, named after the bank of the piece. Each file assembles back to its piece on its own; in order the pieces are the ROM without its header. Operands into other pieces keep their numeric address, so the files do not depend on each other. Without `--source` the listing runs through all pieces.
+
+```sh
+mos65xx-disasm --map lorom --trace --source -o game game.smc
+for f in game/bank_*.s; do mos65xx-asm -c 65816 "$f" -o "${f%.s}.bin"; done
+cat game/bank_*.bin > again.sfc   # the ROM without its copier header
+```
 
 ### Bytes printed as data
 

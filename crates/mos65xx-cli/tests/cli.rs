@@ -482,6 +482,66 @@ fn tables_lead_to_code() {
 }
 
 #[test]
+fn a_rom_is_traced_across_its_banks() {
+    let s = Scratch::new("rom");
+    // A copier header, then a LoROM of two pieces: reset at $00:8000
+    // calls $01:8000 through its mirror.
+    let mut rom = vec![0u8; 512 + 0x10000];
+    rom[512..518].copy_from_slice(&[0x22, 0x00, 0x80, 0x81, 0x80, 0xFE]);
+    rom[512 + 0x7FFC..512 + 0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    rom[512 + 0x8000] = 0x6B;
+    s.file("game.smc", &rom);
+    let out = s.run(
+        DISASM,
+        &[
+            "--map", "lorom", "--trace", "--source", "-o", "src", "game.smc",
+        ],
+    );
+    ok(&out);
+    for (bank, piece) in ["00", "01"].iter().zip(rom[512..].chunks(0x8000)) {
+        let name = format!("src/bank_{bank}.s");
+        ok(&s.run(ASM, &["-c", "65816", &name, "-o", "piece.bin"]));
+        assert_eq!(s.read("piece.bin"), piece, "{bank}");
+    }
+    let bank1 = String::from_utf8(s.read("src/bank_01.s")).unwrap();
+    assert!(
+        bank1.starts_with(".org $018000\nL018000:\n        rtl\n"),
+        "{bank1}"
+    );
+    // The listing runs through both pieces.
+    let out = s.run(
+        DISASM,
+        &["--map", "LoROM", "--entry", "$808000", "game.smc"],
+    );
+    ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("L8000:\n8000:  jsl $818000\n"), "{text}");
+    assert!(text.contains("L018000:\n018000:  rtl\n"), "{text}");
+    fails_with(
+        &s.run(DISASM, &["--map", "lorom", "--source", "game.smc"]),
+        "give -o DIRECTORY",
+    );
+    fails_with(
+        &s.run(DISASM, &["--map", "exhirom", "game.smc"]),
+        "unknown mapping",
+    );
+    fails_with(
+        &s.run(DISASM, &["--map", "hirom", "-c", "6502", "game.smc"]),
+        "for the 65816",
+    );
+    // Clap refuses the combination with its own exit code.
+    let out = s.run(DISASM, &["--map", "lorom", "-a", "$8000", "game.smc"]);
+    assert!(!out.status.success() && stderr(&out).contains("cannot be used with"));
+    fails_with(
+        &s.run(
+            DISASM,
+            &["--map", "lorom", "--source", "-o", "src", "src/bank_00.s"],
+        ),
+        "would overwrite",
+    );
+}
+
+#[test]
 fn no_run_replaces_a_file_it_reads() {
     let s = Scratch::new("reads");
     s.file("defs.inc", "V = 7\n");
