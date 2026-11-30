@@ -25,7 +25,7 @@ Prebuilt binaries for Linux (x86_64, arm64, static), Windows (x86_64) and macOS 
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify mos65xx-0.5.0-linux-x86_64.tar.gz --repo Attackwave/mos65xx
+gh attestation verify mos65xx-0.6.0-linux-x86_64.tar.gz --repo Attackwave/mos65xx
 ```
 
 ## CPU Targets
