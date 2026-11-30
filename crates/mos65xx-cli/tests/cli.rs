@@ -525,6 +525,28 @@ fn a_rom_is_traced_across_its_banks() {
         &s.run(DISASM, &["--map", "exhirom", "game.smc"]),
         "unknown mapping",
     );
+    // The ROM has no internal header to tell its mapping by.
+    fails_with(
+        &s.run(DISASM, &["--map", "auto", "--trace", "game.smc"]),
+        "give --map lorom or --map hirom",
+    );
+    // With a LoROM header after the copier header: map mode $20, a
+    // 64K size, a title, and the checksum pair.
+    let mut named = rom.clone();
+    let h = 512 + 0x7FC0;
+    named[h..h + 0x15].copy_from_slice(b"TWO BANKS            ");
+    named[h + 0x15] = 0x20;
+    named[h + 0x17] = 6;
+    named[h + 0x1C..h + 0x20].copy_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+    s.file("named.smc", &named);
+    let out = s.run(DISASM, &["--map", "auto", "--trace", "named.smc"]);
+    ok(&out);
+    assert!(stderr(&out).contains("note: --map auto: lorom"));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("018000:  rtl\n")
+    );
     fails_with(
         &s.run(DISASM, &["--map", "hirom", "-c", "6502", "game.smc"]),
         "for the 65816",

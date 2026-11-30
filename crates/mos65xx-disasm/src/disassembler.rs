@@ -38,14 +38,17 @@
 //! order of the image. Where code reaches a place with other widths than
 //! the lines above left, the decoding there is off until the next
 //! instruction boundary happens to fit. In tracing mode the widths travel
-//! along each path from the widths of its entry. A call is assumed to
-//! return with the widths it was made with, and `PLP`, `RTI` and `XCE`
-//! are not followed. When two paths reach an instruction with different
+//! along each path from the widths of its entry, and `PLP` restores those
+//! of the `PHP` before it on the path. The path after a call goes on once
+//! the routine is traced, with the widths all its returns (`RTS`, `RTL`)
+//! leave; where they disagree, or a `PLP` pulls what the routine did not
+//! push, the widths of the call stay and the call gets a [`Warning`].
+//! `RTI` and `XCE` are not followed. When two paths reach an instruction with different
 //! widths, the first one decides and the other gets a [`Warning`]. Either
 //! way the lines assemble back, because [`Disassembler::source`] states
 //! the assumed widths with `.a8`/`.a16`/`.i8`/`.i16` wherever they change.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write};
 
 use mos65xx_core::Cpu;
@@ -140,11 +143,17 @@ pub fn address(addr: u32) -> String {
     }
 }
 
-/// Something tracing found questionable, at the address of an
-/// instruction a path leads to. That instruction is not decoded on this
-/// path, and the path ends there.
+/// Something tracing found questionable. Except for
+/// [`Warning::ReturnWidths`], at the address of an instruction a path
+/// leads to: that instruction is not decoded on this path, and the path
+/// ends there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Warning {
+    /// The routine this call (65816) leads to returns with widths that
+    /// differ between its returns or cannot be told; the path after the
+    /// call goes on with the widths of the call.
+    ReturnWidths { address: u32 },
     /// Another path decoded the instruction here with other register
     /// widths, and its decoding is kept.
     WidthConflict {
@@ -166,6 +175,7 @@ impl Warning {
     pub fn address(&self) -> u32 {
         match *self {
             Warning::WidthConflict { address, .. }
+            | Warning::ReturnWidths { address }
             | Warning::Overlap { address }
             | Warning::Undefined { address }
             | Warning::IntoData { address } => address,
@@ -189,6 +199,10 @@ impl fmt::Display for Warning {
                 "reached with {} but decoded with {}",
                 widths(other),
                 widths(kept)
+            ),
+            Warning::ReturnWidths { .. } => f.write_str(
+                "the routine returns with register widths that differ or cannot be told; \
+                 assumed unchanged",
             ),
             Warning::Overlap { .. } => f.write_str("overlaps another instruction"),
             Warning::Undefined { .. } => f.write_str("no instruction the CPU level defines"),
@@ -705,6 +719,158 @@ pub(crate) struct Segment<'a> {
     pub marked: Vec<bool>,
 }
 
+/// The register widths along a path, with those `PHP` saved.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct State {
+    widths: Widths,
+    /// Saved by `PHP` on this path and not pulled yet, the latest last.
+    pushed: Vec<Widths>,
+    /// A `PLP` pulled what the path did not push, so the widths are a
+    /// guess from there on.
+    lost: bool,
+}
+
+/// The most `PHP` a path keeps track of; an older one is forgotten.
+const MAX_PUSHED: usize = 16;
+
+impl State {
+    fn new(widths: Widths) -> Self {
+        State {
+            widths,
+            pushed: Vec::new(),
+            lost: false,
+        }
+    }
+
+    /// The state after `d`. A `PLP` restores the widths of its `PHP`; one
+    /// without keeps the widths, which is all the path can tell.
+    fn after(&self, d: &Decoded) -> Self {
+        let mut next = self.clone();
+        match d.mnemonic {
+            "php" => {
+                if next.pushed.len() == MAX_PUSHED {
+                    next.pushed.remove(0);
+                }
+                next.pushed.push(self.widths);
+            }
+            "plp" => match next.pushed.pop() {
+                Some(widths) => next.widths = widths,
+                None => next.lost = true,
+            },
+            _ => next.widths = widths_after(d, self.widths),
+        }
+        next
+    }
+}
+
+/// What the returns of a routine leave in one register width flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    /// No return was found.
+    Unseen,
+    /// Every return leaves the flag so: 16 bits when true.
+    Is(bool),
+    /// Returns disagree, or one cannot be told.
+    Mixed,
+}
+
+impl Flag {
+    fn join(self, wide: bool, lost: bool) -> Self {
+        match self {
+            _ if lost => Flag::Mixed,
+            Flag::Unseen => Flag::Is(wide),
+            Flag::Is(w) if w == wide => self,
+            _ => Flag::Mixed,
+        }
+    }
+
+    /// The flag after the call, which was made with `wide`: what the
+    /// returns agree on, or else unchanged.
+    fn apply(self, wide: bool) -> bool {
+        match self {
+            Flag::Is(w) => w,
+            Flag::Unseen | Flag::Mixed => wide,
+        }
+    }
+}
+
+/// The register widths a routine returns with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Returns {
+    a: Flag,
+    x: Flag,
+}
+
+impl Returns {
+    const UNSEEN: Returns = Returns {
+        a: Flag::Unseen,
+        x: Flag::Unseen,
+    };
+    const MIXED: Returns = Returns {
+        a: Flag::Mixed,
+        x: Flag::Mixed,
+    };
+
+    fn join(self, state: &State) -> Self {
+        Returns {
+            a: self.a.join(state.widths.a16, state.lost),
+            x: self.x.join(state.widths.x16, state.lost),
+        }
+    }
+
+    fn apply(self, widths: Widths) -> Widths {
+        Widths {
+            a16: self.a.apply(widths.a16),
+            x16: self.x.apply(widths.x16),
+        }
+    }
+
+    fn mixed(self) -> bool {
+        self.a == Flag::Mixed || self.x == Flag::Mixed
+    }
+}
+
+/// A call whose return path is not followed yet.
+struct Call {
+    /// The segment of the call, and the call's address in it.
+    segment: usize,
+    at: u32,
+    target: u32,
+    /// Where the path goes on, and the state there before the return.
+    next: u32,
+    state: State,
+}
+
+/// The most states one search for the returns of a routine visits, and
+/// the most nested calls it follows.
+const MAX_WALK: usize = 1 << 14;
+const MAX_DEPTH: usize = 64;
+/// The most states all searches of one trace visit together. Beyond
+/// that, a call is assumed to keep the widths, and says so.
+const MAX_WALKS: usize = 1 << 24;
+
+/// A routine's return widths depend on the return of a pending call,
+/// at this segment and offset.
+struct Wait((usize, usize));
+
+struct Tracer<'a, R> {
+    cpu: Cpu,
+    segments: &'a [Segment<'a>],
+    resolve: R,
+    layouts: Vec<Layout>,
+    /// The bytes inside an instruction, per segment.
+    code: Vec<Vec<bool>>,
+    /// Addresses to go on at, the state there, and whether a name goes
+    /// there: entries and targets are named, a fall-through is not.
+    work: Vec<(u32, State, bool)>,
+    pending: Vec<Call>,
+    /// The returns of routines entered with some widths.
+    known: HashMap<(u32, Widths), Returns>,
+    /// The searches under way, against recursion.
+    active: HashSet<(u32, Widths)>,
+    walked: usize,
+}
+
 /// Follow the control flow from `entries` through `segments`, which
 /// `resolve` maps addresses to: a segment and an offset in it, or none
 /// for an address no segment holds. Returns a layout for each segment,
@@ -716,85 +882,265 @@ pub(crate) struct Segment<'a> {
 /// decoded at the address it is reached by, so a jump keeps the bank the
 /// code runs in when a segment can be reached through several banks;
 /// labels and warnings take the address of the segment.
+///
+/// On the 65816 the path after a call goes on only once the routine is
+/// traced, with the widths its returns agree on; `PHP` and `PLP` are
+/// followed on the way.
 pub(crate) fn trace(
     cpu: Cpu,
     segments: &[Segment],
     entries: &[(u32, Widths)],
     resolve: impl Fn(u32) -> Option<(usize, usize)>,
 ) -> Vec<Layout> {
-    let mut layouts: Vec<Layout> = segments
-        .iter()
-        .map(|s| Layout {
-            starts: vec![None; s.data.len()],
-            targets: Vec::new(),
-            warnings: Vec::new(),
-        })
-        .collect();
-    let mut code: Vec<Vec<bool>> = segments.iter().map(|s| vec![false; s.data.len()]).collect();
-    // Entries and targets are named; a fall-through is not.
-    let mut work: Vec<(u32, Widths, bool)> =
-        entries.iter().rev().map(|&(a, w)| (a, w, true)).collect();
-    // Every step either ends a path or claims bytes no step claimed
-    // before, and pushes at most two more: the loop is bounded by the
-    // size of the segments.
-    while let Some((addr, widths, named)) = work.pop() {
-        // A path that leaves the segments is not followed.
-        let Some((s, off)) = resolve(addr) else {
-            continue;
+    let mut tracer = Tracer {
+        cpu,
+        segments,
+        resolve,
+        layouts: segments
+            .iter()
+            .map(|s| Layout {
+                starts: vec![None; s.data.len()],
+                targets: Vec::new(),
+                warnings: Vec::new(),
+            })
+            .collect(),
+        code: segments.iter().map(|s| vec![false; s.data.len()]).collect(),
+        work: entries
+            .iter()
+            .rev()
+            .map(|&(a, w)| (a, State::new(w), true))
+            .collect(),
+        pending: Vec::new(),
+        known: HashMap::new(),
+        active: HashSet::new(),
+        walked: 0,
+    };
+    // Each round ends one pending call, and calls are made by decoding
+    // instructions: the rounds are bounded by the size of the segments.
+    loop {
+        tracer.run();
+        let Some(call) = tracer.ready() else {
+            break;
         };
-        let (segment, layout, code) = (&segments[s], &mut layouts[s], &mut code[s]);
-        let at = segment.origin + off as u32;
-        if named {
-            layout.targets.push(at);
-        }
-        let warnings = &mut layout.warnings;
-        if let Some(kept) = layout.starts[off] {
-            if kept != widths {
-                warnings.push(Warning::WidthConflict {
-                    address: at,
-                    kept,
-                    other: widths,
-                });
-            }
-            continue;
-        }
-        let Some(d) = decode(segment.data, off, addr, cpu, widths) else {
-            warnings.push(if segment.marked[off] {
-                Warning::IntoData { address: at }
-            } else if code[off] {
-                Warning::Overlap { address: at }
-            } else {
-                Warning::Undefined { address: at }
-            });
-            continue;
-        };
-        let end = off + d.bytes.len();
-        if segment.marked[off..end].contains(&true) {
-            warnings.push(Warning::IntoData { address: at });
-            continue;
-        }
-        if code[off..end].contains(&true) {
-            warnings.push(Warning::Overlap { address: at });
-            continue;
-        }
-        layout.starts[off] = Some(widths);
-        code[off..end].fill(true);
-        let next = widths_after(&d, widths);
-        let (target, falls_through) = flow(&d);
-        if let Some(target) = target {
-            work.push((target, next, true));
-        }
-        if falls_through {
-            // The program counter wraps within its bank.
-            let low = (addr as u16).wrapping_add(d.bytes.len() as u16);
-            work.push((addr & !0xFFFF | u32::from(low), next, false));
-        }
+        tracer.go_on(call);
     }
+    let mut layouts = tracer.layouts;
     for layout in &mut layouts {
         layout.warnings.sort_by_key(Warning::address);
         layout.warnings.dedup_by_key(|w| w.address());
     }
     layouts
+}
+
+impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
+    /// Follow the paths of the work list until it is empty.
+    fn run(&mut self) {
+        // Every step either ends a path or claims bytes no step claimed
+        // before, and adds at most two more.
+        while let Some((addr, state, named)) = self.work.pop() {
+            // A path that leaves the segments is not followed.
+            let Some((s, off)) = (self.resolve)(addr) else {
+                continue;
+            };
+            let (segment, layout, code) =
+                (&self.segments[s], &mut self.layouts[s], &mut self.code[s]);
+            let at = segment.origin + off as u32;
+            if named {
+                layout.targets.push(at);
+            }
+            let widths = state.widths;
+            let warnings = &mut layout.warnings;
+            if let Some(kept) = layout.starts[off] {
+                if kept != widths {
+                    warnings.push(Warning::WidthConflict {
+                        address: at,
+                        kept,
+                        other: widths,
+                    });
+                }
+                continue;
+            }
+            let Some(d) = decode(segment.data, off, addr, self.cpu, widths) else {
+                warnings.push(if segment.marked[off] {
+                    Warning::IntoData { address: at }
+                } else if code[off] {
+                    Warning::Overlap { address: at }
+                } else {
+                    Warning::Undefined { address: at }
+                });
+                continue;
+            };
+            let end = off + d.bytes.len();
+            if segment.marked[off..end].contains(&true) {
+                warnings.push(Warning::IntoData { address: at });
+                continue;
+            }
+            if code[off..end].contains(&true) {
+                warnings.push(Warning::Overlap { address: at });
+                continue;
+            }
+            layout.starts[off] = Some(widths);
+            code[off..end].fill(true);
+            let next = state.after(&d);
+            let (target, falls_through) = flow(&d);
+            // Only the 65816 can change widths in a routine.
+            let call = target.filter(|_| self.cpu == Cpu::M65816 && is_call(&d));
+            if let Some(target) = target {
+                // A routine starts with no `PHP` of its own.
+                let entered = match call {
+                    Some(_) => State::new(next.widths),
+                    None => next.clone(),
+                };
+                self.work.push((target, entered, true));
+            }
+            if falls_through {
+                let following = following(&d);
+                match call {
+                    Some(target) => self.pending.push(Call {
+                        segment: s,
+                        at,
+                        target,
+                        next: following,
+                        state: next,
+                    }),
+                    None => self.work.push((following, next, false)),
+                }
+            }
+        }
+    }
+
+    /// Take the latest pending call, or the call its routine waits on,
+    /// and so on, with the widths the routine returns with. A call in a
+    /// cycle of waits keeps its widths.
+    fn ready(&mut self) -> Option<(Call, Returns)> {
+        let waiting: HashMap<(usize, usize), usize> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some(((self.resolve)(c.next)?, i)))
+            .collect();
+        let mut i = self.pending.len().checked_sub(1)?;
+        let mut tried = HashSet::new();
+        // Simplification: a cycle (recursion through a pending return) falls
+        // back to unchanged widths; precise for routines that keep them.
+        let returns = loop {
+            if !tried.insert(i) {
+                break Returns::UNSEEN;
+            }
+            let (target, widths) = (self.pending[i].target, self.pending[i].state.widths);
+            match self.returns(target, widths, 0, &waiting) {
+                Ok(returns) => break returns,
+                Err(Wait(at)) => i = waiting[&at],
+            }
+        };
+        Some((self.pending.remove(i), returns))
+    }
+
+    /// Go on after `call` with the widths its routine returns with.
+    fn go_on(&mut self, (call, returns): (Call, Returns)) {
+        if returns.mixed() {
+            self.layouts[call.segment]
+                .warnings
+                .push(Warning::ReturnWidths { address: call.at });
+        }
+        let mut state = call.state;
+        state.widths = returns.apply(state.widths);
+        self.work.push((call.next, state, false));
+    }
+
+    /// The widths the routine at `target`, entered with `widths`, returns
+    /// with, along the instructions tracing decoded. `Wait` when a path
+    /// reaches a return of a call that is still pending (in `waiting`).
+    fn returns(
+        &mut self,
+        target: u32,
+        widths: Widths,
+        depth: usize,
+        waiting: &HashMap<(usize, usize), usize>,
+    ) -> Result<Returns, Wait> {
+        let key = (target, widths);
+        if let Some(&returns) = self.known.get(&key) {
+            return Ok(returns);
+        }
+        if self.active.contains(&key) {
+            // Simplification: a recursive call is assumed not to change what
+            // the routine returns with; exact would need a fixed point.
+            return Ok(Returns::UNSEEN);
+        }
+        if depth == MAX_DEPTH {
+            return Ok(Returns::MIXED);
+        }
+        self.active.insert(key);
+        let result = self.walk(target, widths, depth, waiting);
+        self.active.remove(&key);
+        if let Ok(returns) = result {
+            self.known.insert(key, returns);
+        }
+        result
+    }
+
+    fn walk(
+        &mut self,
+        target: u32,
+        widths: Widths,
+        depth: usize,
+        waiting: &HashMap<(usize, usize), usize>,
+    ) -> Result<Returns, Wait> {
+        let mut returns = Returns::UNSEEN;
+        let mut seen: HashSet<(u32, State)> = HashSet::new();
+        let mut stack = vec![(target, State::new(widths))];
+        while let Some((addr, state)) = stack.pop() {
+            if !seen.insert((addr, state.clone())) {
+                continue;
+            }
+            self.walked += 1;
+            if seen.len() > MAX_WALK || self.walked > MAX_WALKS {
+                return Ok(Returns::MIXED);
+            }
+            let Some((s, off)) = (self.resolve)(addr) else {
+                continue;
+            };
+            let Some(decoded_with) = self.layouts[s].starts[off] else {
+                if waiting.contains_key(&(s, off)) {
+                    return Err(Wait((s, off)));
+                }
+                // A path tracing ended here.
+                continue;
+            };
+            let Some(d) = decode(self.segments[s].data, off, addr, self.cpu, decoded_with) else {
+                continue;
+            };
+            if matches!(d.mnemonic, "rts" | "rtl") {
+                returns = returns.join(&state);
+                continue;
+            }
+            let mut next = state.after(&d);
+            let (to, falls_through) = flow(&d);
+            match to {
+                Some(callee) if is_call(&d) => {
+                    let inner = self.returns(callee, next.widths, depth + 1, waiting)?;
+                    next.widths = inner.apply(next.widths);
+                }
+                Some(to) => stack.push((to, next.clone())),
+                None => {}
+            }
+            if falls_through {
+                stack.push((following(&d), next));
+            }
+        }
+        Ok(returns)
+    }
+}
+
+/// Whether `d` calls a routine that returns behind it.
+fn is_call(d: &Decoded) -> bool {
+    matches!(d.mnemonic, "jsr" | "jsl")
+}
+
+/// The address after `d`. The program counter wraps within its bank.
+fn following(d: &Decoded) -> u32 {
+    let low = (d.addr as u16).wrapping_add(d.bytes.len() as u16);
+    d.addr & !0xFFFF | u32::from(low)
 }
 
 /// Where execution goes after `d`: the target it may jump to, and
@@ -1182,6 +1528,47 @@ L0809:
                 .collect::<Vec<_>>(),
             ["$8000: reached with .a16/.i8 but decoded with .a8/.i8"]
         );
+    }
+
+    #[test]
+    fn calls_return_with_the_widths_of_their_routine() {
+        let entry = [(0x8000, Widths::default())];
+        let run = |data: &[u8]| traced(data, 0x8000, Cpu::M65816, &entry);
+        // JSR sub; LDA #$1234; RTS; sub: REP #$20; RTS.
+        let d = run(&[0x20, 0x07, 0x80, 0xA9, 0x34, 0x12, 0x60, 0xC2, 0x20, 0x60]);
+        assert_eq!(texts(&d)[1], "lda #$1234");
+        assert!(d.warnings().is_empty());
+        // sub: PHP; REP #$20; PLP; RTS keeps the widths of the caller.
+        let d = run(&[
+            0x20, 0x06, 0x80, 0xA9, 0x12, 0x60, 0x08, 0xC2, 0x20, 0x28, 0x60,
+        ]);
+        assert_eq!(texts(&d)[1], "lda #$12");
+        assert!(d.warnings().is_empty());
+        // sub: BEQ +; REP #$20; RTS; +: RTS returns either way, and a
+        // PLP without PHP cannot be told: the caller keeps its widths.
+        let mixed = [
+            0x20, 0x06, 0x80, 0xA9, 0x12, 0x60, 0xF0, 0x03, 0xC2, 0x20, 0x60, 0x60,
+        ];
+        let lost = [0x20, 0x06, 0x80, 0xA9, 0x12, 0x60, 0x28, 0x60];
+        for data in [&mixed[..], &lost] {
+            let d = run(data);
+            assert_eq!(texts(&d)[1], "lda #$12");
+            assert_eq!(d.warnings(), [Warning::ReturnWidths { address: 0x8000 }]);
+        }
+        // sub: BEQ out; JSR sub; out: REP #$20; RTS calls itself.
+        let d = run(&[
+            0x20, 0x07, 0x80, 0xA9, 0x34, 0x12, 0x60, 0xF0, 0x03, 0x20, 0x07, 0x80, 0xC2, 0x20,
+            0x60,
+        ]);
+        assert_eq!(texts(&d)[1], "lda #$1234");
+        // Other CPU levels have no widths to return.
+        let d = traced(
+            &[0x20, 0x04, 0x80, 0x60, 0x08, 0x28, 0x60],
+            0x8000,
+            Cpu::M65C02,
+            &entry,
+        );
+        assert!(d.warnings().is_empty());
     }
 
     #[test]

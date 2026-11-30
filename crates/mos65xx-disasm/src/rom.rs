@@ -71,6 +71,93 @@ impl Mapping {
     }
 }
 
+impl Mapping {
+    /// The mapping the internal header of `rom` (without a copier
+    /// header) names, if the header tells: the checksum and its
+    /// complement, the map mode, the size, the title and a reset vector
+    /// into the ROM area count for each candidate, and one has to win.
+    /// A header that a ROM hack left with a stale checksum still counts
+    /// through the rest.
+    pub fn detect(rom: &[u8]) -> Option<Mapping> {
+        let lo = header_score(rom, Mapping::LoRom);
+        let hi = header_score(rom, Mapping::HiRom);
+        match (lo, hi) {
+            (Some(lo), hi) if lo >= MIN_SCORE && hi.is_none_or(|hi| lo > hi) => {
+                Some(Mapping::LoRom)
+            }
+            (lo, Some(hi)) if hi >= MIN_SCORE && lo.is_none_or(|lo| hi > lo) => {
+                Some(Mapping::HiRom)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The least score a header needs: a matching map mode and one more
+/// sign, or the checksum pair.
+const MIN_SCORE: u32 = 3;
+
+/// How well the bytes where `mapping` keeps its header look like one;
+/// none where it cannot be one at all.
+fn header_score(rom: &[u8], mapping: Mapping) -> Option<u32> {
+    let base = mapping.piece_size() - 0x40;
+    let h = rom.get(base..base + 0x40)?;
+    let word = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]);
+    // The CPU starts in bank zero, where both mappings put the ROM at
+    // $8000 and above.
+    if word(0x3C) < 0x8000 {
+        return None;
+    }
+    let mut score = 0;
+    let map_mode = h[0x15] & 0xEF;
+    if map_mode == 0x20 | u8::from(mapping == Mapping::HiRom) {
+        score += 2;
+    }
+    let (complement, checksum) = (word(0x1C), word(0x1E));
+    if complement ^ checksum == 0xFFFF {
+        score += 2;
+        if checksum_of(rom) == Some(checksum) {
+            score += 4;
+        }
+    }
+    // The size byte is log2 of the size in KiB.
+    if h[0x17] < 16
+        && (0x400usize << h[0x17]).div_ceil(2) < rom.len()
+        && rom.len() <= 0x400 << h[0x17]
+    {
+        score += 1;
+    }
+    // ASCII, or the katakana of JIS X 0201.
+    if h[..0x15]
+        .iter()
+        .all(|&b| (0x20..0x7F).contains(&b) || (0xA1..0xE0).contains(&b))
+    {
+        score += 1;
+    }
+    Some(score)
+}
+
+/// The checksum the header keeps: the sum of all bytes, with a part past
+/// a power of two counted as often as it fits that power. None for a
+/// size where that does not come out even.
+fn checksum_of(rom: &[u8]) -> Option<u16> {
+    let sum = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0u16, |s, &b| s.wrapping_add(u16::from(b)))
+    };
+    let whole = 1usize << rom.len().ilog2();
+    let rest = rom.len() - whole;
+    if rest == 0 {
+        return Some(sum(rom));
+    }
+    if !whole.is_multiple_of(rest) {
+        return None;
+    }
+    let times = (whole / rest) as u16;
+    Some(sum(&rom[..whole]).wrapping_add(sum(&rom[whole..]).wrapping_mul(times)))
+}
+
 /// A ROM cut into its pieces, disassembled together.
 pub struct Rom {
     mapping: Mapping,
@@ -311,6 +398,53 @@ mod tests {
         r.add_data(0x01_8003, 0x01_8003).unwrap();
         assert!(r.sources()[1].contains("spare:\n"));
         assert_eq!(r.warnings().len(), 1);
+    }
+
+    /// A ROM of `len` bytes with a valid header for `mapping`.
+    fn with_header(len: usize, mapping: Mapping) -> Vec<u8> {
+        let mut rom = vec![0u8; len];
+        let h = mapping.piece_size() - 0x40;
+        rom[h..h + 0x15].copy_from_slice(b"TEST TITLE           ");
+        rom[h + 0x15] = 0x20 | u8::from(mapping == Mapping::HiRom);
+        rom[h + 0x17] = (len >> 10).ilog2() as u8;
+        rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+        // The two words sum to $1FE whatever they are.
+        rom[h + 0x1C..h + 0x1E].copy_from_slice(&[0xFF, 0xFF]);
+        let sum = checksum_of(&rom).unwrap();
+        rom[h + 0x1C..h + 0x1E].copy_from_slice(&(!sum).to_le_bytes());
+        rom[h + 0x1E..h + 0x20].copy_from_slice(&sum.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn the_header_tells_the_mapping() {
+        let lo = with_header(0x2_0000, Mapping::LoRom);
+        assert_eq!(Mapping::detect(&lo), Some(Mapping::LoRom));
+        let hi = with_header(0x2_0000, Mapping::HiRom);
+        assert_eq!(Mapping::detect(&hi), Some(Mapping::HiRom));
+        // A stale checksum: the map mode, size and title still tell.
+        let mut hack = hi.clone();
+        hack[0x1_0000] ^= 1;
+        assert_eq!(Mapping::detect(&hack), Some(Mapping::HiRom));
+        // No header, a reset vector into RAM, or too small for either.
+        assert_eq!(Mapping::detect(&[0; 0x2_0000]), None);
+        let mut ram = lo.clone();
+        ram[0x7FFD] = 0x12;
+        assert_eq!(Mapping::detect(&ram), None);
+        assert_eq!(Mapping::detect(&[0; 0x100]), None);
+        // Two headers, each with all but the checksum right: no guess.
+        let mut both = lo.clone();
+        both[0x8000..].copy_from_slice(&hi[0x8000..]);
+        assert_eq!(Mapping::detect(&both), None);
+    }
+
+    #[test]
+    fn checksums_mirror_the_rest() {
+        // 96K: the last 32K count twice.
+        let mut rom = vec![1u8; 0x1_8000];
+        rom[0x1_0000..].fill(2);
+        assert_eq!(checksum_of(&rom), Some((0x1_0000 + 2 * 2 * 0x8000) as u16));
+        assert_eq!(checksum_of(&[1; 0x1_8001]), None);
     }
 
     #[test]
