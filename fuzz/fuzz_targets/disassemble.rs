@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
 
     if !image.is_empty() && selector & 0x80 != 0 {
         // Tracing from the origin and the vectors, with widths from the
-        // selector.
+        // selector, and with the tables it finds.
         let widths = Widths {
             a16: selector & 0x20 != 0,
             x16: selector & 0x40 != 0,
@@ -37,6 +37,9 @@ fuzz_target!(|data: &[u8]| {
         dis.add_entry(origin, widths)
             .expect("the origin lies in the image");
         dis.trace_vectors();
+        if selector & 0x10 != 0 {
+            dis.find_tables();
+        }
     }
     let lines = dis.disassemble();
     let mut next = origin;
