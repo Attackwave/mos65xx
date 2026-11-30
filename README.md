@@ -1,6 +1,6 @@
 # MOS 65xx Family (mos65xx) Assembler & Disassembler
 
-A two-pass assembler and a linear disassembler for the 65xx family of processors, from the MOS 6502 to the 16-bit 65C816, written in Rust. The two are built to agree with each other: the source the disassembler writes assembles back to the image it was given, byte for byte.
+A two-pass assembler and a disassembler that can follow the control flow, for the 65xx family of processors, from the MOS 6502 to the 16-bit 65C816, written in Rust. The two are built to agree with each other: the source the disassembler writes assembles back to the image it was given, byte for byte.
 
 ## Features
 
@@ -307,21 +307,44 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
 | `--source` | Emit assembler source instead of a listing |
 | `--symbols FILE` | Symbol file, repeatable (see below) |
+| `--trace` | Follow the control flow from the interrupt vectors and every `--entry` (see below) |
+| `--entry ADDR[:a16][:i16]` | Trace from this address, repeatable; implies `--trace`. On the 65C816 the register widths there can follow (`a8`, `a16`, `i8`, `i16`; 8 bits unless stated) |
+| `--data START-END` | Treat the inclusive range as data, repeatable; in either mode |
 
-Decoding is linear from the first byte to the last. There is no control-flow tracing, so data between code is decoded as if it were instructions. That is deliberate: the output has to cover every byte, and a linear walk always does.
+### Linear and tracing mode
 
-Branch targets that fall on a decoded line get a generated label (`L0034`). A branch to anywhere else keeps its target as an address.
+By default decoding is linear from the first byte to the last, so data between code is decoded as if it were instructions. Ranges given with `--data` are printed as data instead.
+
+With `--trace` or `--entry` the disassembler follows the control flow instead. It starts at every `--entry` and at the interrupt vectors the image holds (`$FFFA`–`$FFFF`; on the 65C816 also the native vectors from `$FFE4`, all in bank zero, with 8-bit registers), and goes on through branches, `jmp`, `jsr`, `jsl` and `jml` to targets in the image and after every instruction that can go on. A path ends at `rts`, `rti`, `rtl`, `brk`, `stp`, `jam` and every jump through memory. Every byte no path reaches is printed as `.byte` data, eight to a line. Entries and targets get a generated label.
+
+```sh
+mos65xx-disasm -c 65816 -a '$008000' --trace --source bank00.bin > bank00.s
+mos65xx-disasm -c 65816 -a '$018000' --entry '$018000:a16:i16' --data '$01c000-$01ffff' bank01.bin
+```
+
+What tracing cannot see stays data, and needs an `--entry` to become code:
+
+- targets of jumps through memory: `jmp ($1234)`, `jmp ($1234,x)`, jump tables, an address pushed for `rts` or `rtl`;
+- code behind data that a called routine skips on return (`jsr print` followed by its text): there the path runs on into the data, which `--data` prevents;
+- code entered only from another image, such as another bank.
+
+Where paths disagree, the first one wins and the other gets a warning on stderr: a path into the middle of an instruction or into marked data, an opcode the CPU level does not define, or on the 65C816 an instruction reached with other register widths than it was decoded with. At most 100 warnings are listed; the rest are counted. The given entries are followed before the vectors, so an `--entry` with explicit widths wins over a path from a vector.
+
+On the 65C816 the register widths travel along each path from those of its entry, through `rep` and `sep`. A call is assumed to return with the widths it was made with, and `plp`, `rti` and `xce` are not followed.
+
+Branch targets that fall on a decoded line or at the start of data get a generated label (`L0034`). A branch to anywhere else keeps its target as an address.
 
 ### The 65C816
 
 An image is one bank: give its address with the bank byte (`-a '$018000'`), and addresses in a bank above zero are printed with it, six digits; in bank zero they have four. A ROM larger than 64K has to be cut into its banks first.
 
-The length of an immediate operand depends on register widths that only the running program knows. The disassembler assumes 8-bit registers at the first byte and follows every `rep` and `sep` in the order of the image, not in the order of execution. Where code is entered with other widths than the lines above it left, the instructions there are decoded wrongly until the decoding falls back into step. The listing shows this as implausible instructions; nothing marks it. In `--source` mode the assumed widths are written out as `.a8`/`.a16`/`.i8`/`.i16` wherever they change, so the source still assembles back to the image.
+The length of an immediate operand depends on register widths that only the running program knows. In linear mode the disassembler assumes 8-bit registers at the first byte and follows every `rep` and `sep` in the order of the image, not in the order of execution. Where code is entered with other widths than the lines above it left, the instructions there are decoded wrongly until the decoding falls back into step; the listing shows this as implausible instructions, and nothing marks it. Tracing mode follows the widths along the paths instead and warns where they disagree (see above). In `--source` mode the assumed widths are written out as `.a8`/`.a16`/`.i8`/`.i16` wherever they change, so the source still assembles back to the image.
 
 ### Bytes printed as data
 
 A line is printed as `.byte` whenever its instruction form would not assemble back to the same bytes:
 
+- the bytes are marked with `--data`, or in tracing mode no path reaches them;
 - the opcode is not defined at the CPU level, or the image ends in the middle of the instruction;
 - the opcode is a second encoding of an instruction that has a preferred one (`$EB` is `sbc #` like `$E9`; `jam` has twelve opcodes).
 

@@ -383,6 +383,76 @@ L018005:
 }
 
 #[test]
+fn tracing_end_to_end() {
+    let s = Scratch::new("trace");
+    // RESET: JSR sub; JMP done; a text no path reaches; sub: LDX #$1234
+    // with 16-bit index registers; done: RTS. Then the vectors.
+    let mut image = vec![0u8; 0x100];
+    image[..14].copy_from_slice(&[
+        0x20, 0x0B, 0xFF, 0x4C, 0x0E, 0xFF, b'h', b'e', b'l', b'l', b'o', 0xA2, 0x34, 0x12,
+    ]);
+    image[14] = 0x60;
+    image[0xFC..].copy_from_slice(&[0x00, 0xFF, 0x00, 0x00]);
+    s.file("rom.bin", &image);
+    let base = [
+        "-c",
+        "65816",
+        "-a",
+        "$ff00",
+        "--entry",
+        "$ff0b:i16",
+        "--trace",
+    ];
+    let out = s.run(
+        DISASM,
+        &[&base[..], &["--source", "-o", "rom.s", "rom.bin"]].concat(),
+    );
+    ok(&out);
+    let src = String::from_utf8(s.read("rom.s")).unwrap();
+    assert!(src.contains("Lff00:\n        jsr $ff0b\n        jmp $ff0e\n        .byte $68,$65,$6c,$6c,$6f\n        .i16\nLff0b:\n        ldx #$1234\n"), "{src}");
+    ok(&s.run(ASM, &["-c", "65816", "rom.s", "-o", "again.bin"]));
+    assert_eq!(s.read("again.bin"), image);
+    // The call from the reset vector meets the entry with other widths,
+    // and both paths run into the byte marked as data: one warning each.
+    let out = s.run(
+        DISASM,
+        &[
+            "-c",
+            "65816",
+            "-a",
+            "$ff00",
+            "--entry",
+            "$ff0b:i16",
+            "--data",
+            "$ff0e-$ff0e",
+            "rom.bin",
+        ],
+    );
+    ok(&out);
+    assert_eq!(
+        stderr(&out),
+        "warning: $ff0b: reached with .a8/.i8 but decoded with .a8/.i16\n\
+         warning: $ff0e: reaches bytes marked as data\n"
+    );
+    fails_with(
+        &s.run(DISASM, &["-c", "6502", "--entry", "0:a16", "rom.bin"]),
+        "no register widths",
+    );
+    fails_with(
+        &s.run(DISASM, &["--entry", "$100", "rom.bin"]),
+        "outside the image",
+    );
+    fails_with(
+        &s.run(DISASM, &["--data", "5", "rom.bin"]),
+        "expected START-END",
+    );
+    fails_with(
+        &s.run(DISASM, &["-a", "$1000", "--trace", "rom.bin"]),
+        "no interrupt vector",
+    );
+}
+
+#[test]
 fn no_run_replaces_a_file_it_reads() {
     let s = Scratch::new("reads");
     s.file("defs.inc", "V = 7\n");

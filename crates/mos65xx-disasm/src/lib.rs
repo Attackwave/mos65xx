@@ -3,8 +3,8 @@
 //! The core primitive is [`decoder::decode`]: one instruction at a time
 //! against the opcode table of a CPU level, so an opcode the level does not
 //! define simply falls out as data. [`disassembler::Disassembler`] wraps it
-//! in a two-pass linear walk: pass 1 discovers branch targets, pass 2 emits
-//! the lines with those targets named.
+//! in a two-pass walk, linear or along the control flow: pass 1 discovers
+//! branch targets, pass 2 emits the lines with those targets named.
 //!
 //! ```
 //! use mos65xx_core::Cpu;
