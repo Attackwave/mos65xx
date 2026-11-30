@@ -43,9 +43,10 @@ struct Args {
     cpu: Option<String>,
 
     /// Read the input as a whole 65816 cartridge ROM placed by this
-    /// mapping (lorom, hirom), traced across its banks. A 512-byte copier
-    /// header is skipped. --source writes one file per bank into the
-    /// directory -o names
+    /// mapping (lorom, hirom, or auto to read it from the ROM's internal
+    /// header), traced across its banks. A 512-byte copier header is
+    /// skipped. --source writes one file per bank into the directory -o
+    /// names
     #[arg(long, value_name = "MAPPING")]
     map: Option<String>,
 
@@ -190,11 +191,17 @@ fn display(path: &Path) -> String {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    // Some(None): the header of the ROM tells.
     let mapping = match args.map.as_deref().map(str::to_ascii_lowercase).as_deref() {
         None => None,
-        Some("lorom") => Some(Mapping::LoRom),
-        Some("hirom") => Some(Mapping::HiRom),
-        Some(other) => return Err(format!("unknown mapping '{other}' (known: lorom, hirom)")),
+        Some("lorom") => Some(Some(Mapping::LoRom)),
+        Some("hirom") => Some(Some(Mapping::HiRom)),
+        Some("auto") => Some(None),
+        Some(other) => {
+            return Err(format!(
+                "unknown mapping '{other}' (known: lorom, hirom, auto)"
+            ));
+        }
     };
     let default_cpu = if mapping.is_some() { "65816" } else { "6502" };
     let cpu_name = args.cpu.as_deref().unwrap_or(default_cpu);
@@ -247,6 +254,23 @@ fn run(args: Args) -> Result<(), String> {
             if data.len() % 1024 == COPIER_HEADER_BYTES {
                 data.drain(..COPIER_HEADER_BYTES);
             }
+            let mapping = match mapping {
+                Some(mapping) => mapping,
+                None => {
+                    let mapping = Mapping::detect(&data).ok_or_else(|| {
+                        format!(
+                            "{input}: --map auto: the internal header does not tell LoROM from \
+                             HiROM; give --map lorom or --map hirom"
+                        )
+                    })?;
+                    let name = match mapping {
+                        Mapping::LoRom => "lorom",
+                        Mapping::HiRom => "hirom",
+                    };
+                    report(format_args!("note: --map auto: {name}"));
+                    mapping
+                }
+            };
             Subject::Rom(Rom::new(&data, mapping).map_err(|e| format!("{input}: {e}"))?)
         }
         None => Subject::Image(

@@ -311,7 +311,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `--entry ADDR[:a16][:i16]` | Trace from this address, repeatable; implies `--trace`. On the 65C816 the register widths there can follow (`a8`, `a16`, `i8`, `i16`; 8 bits unless stated) |
 | `--data START-END` | Treat the inclusive range as data, repeatable; in either mode |
 | `--table START-END[:long][:a16][:i16]` | Treat the inclusive range as a table of code pointers and trace from each, repeatable; implies `--trace` |
-| `--map lorom\|hirom` | Read the input as a whole 65C816 cartridge ROM; conflicts with `-a` (see below) |
+| `--map lorom\|hirom\|auto` | Read the input as a whole 65C816 cartridge ROM; `auto` reads the mapping from its internal header; conflicts with `-a` (see below) |
 
 ### Linear and tracing mode
 
@@ -334,7 +334,7 @@ A table of code pointers, as a dispatcher reads it for `jmp ($1234,x)` or behind
 
 Where paths disagree, the first one wins and the other gets a warning on stderr: a path into the middle of an instruction or into marked data, an opcode the CPU level does not define, or on the 65C816 an instruction reached with other register widths than it was decoded with. At most 100 warnings are listed; the rest are counted. Entries are followed first, then tables, then vectors, so an `--entry` with explicit widths wins over a path from a vector.
 
-On the 65C816 the register widths travel along each path from those of its entry, through `rep` and `sep`. A call is assumed to return with the widths it was made with, and `plp`, `rti` and `xce` are not followed.
+On the 65C816 the register widths travel along each path from those of its entry, through `rep` and `sep`, and `plp` restores those of the `php` before it on the path. The path after a `jsr` or `jsl` goes on once the routine is traced, with the widths all its `rts` and `rtl` leave, followed through the calls the routine makes in turn. Where the returns disagree, or a `plp` pulls what the routine did not push, the path goes on with the widths of the call, and the call gets a warning. A routine that calls itself is assumed not to change its widths through that call, and `rti` and `xce` are not followed.
 
 Branch targets that fall on a decoded line or at the start of data get a generated label (`L0034`). A branch to anywhere else keeps its target as an address.
 
@@ -346,7 +346,7 @@ The length of an immediate operand depends on register widths that only the runn
 
 ### Cartridge ROMs
 
-`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. The mapping cuts the ROM into the pieces the cartridge places in the address space:
+`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. `--map auto` reads the mapping from the internal header at `$7FC0` (LoROM) or `$FFC0` (HiROM) of the ROM, and names it on stderr: a candidate counts its map mode, a checksum that matches its complement and the ROM, a size byte that fits, and a printable title, and is out where its reset vector points below `$8000`. A ROM hack with a stale checksum is still told by the rest. Where neither candidate wins clearly, the run fails and asks for the mapping. The mapping cuts the ROM into the pieces the cartridge places in the address space:
 
 | Mapping | Pieces | Mirrors that reach them |
 |---------|--------|-------------------------|
@@ -360,7 +360,7 @@ Each piece is disassembled as an image of its own, at the address of its first b
 With `--source`, `-o` names a directory, created if missing, that receives one file per piece, `bank_00.s`, `bank_01.s` and so on, named after the bank of the piece. Each file assembles back to its piece on its own; in order the pieces are the ROM without its header. Operands into other pieces keep their numeric address, so the files do not depend on each other. Without `--source` the listing runs through all pieces.
 
 ```sh
-mos65xx-disasm --map lorom --trace --source -o game game.smc
+mos65xx-disasm --map auto --trace --source -o game game.smc
 for f in game/bank_*.s; do mos65xx-asm -c 65816 "$f" -o "${f%.s}.bin"; done
 cat game/bank_*.bin > again.sfc   # the ROM without its copier header
 ```
