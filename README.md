@@ -310,25 +310,28 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `--trace` | Follow the control flow from the interrupt vectors and every `--entry` (see below) |
 | `--entry ADDR[:a16][:i16]` | Trace from this address, repeatable; implies `--trace`. On the 65C816 the register widths there can follow (`a8`, `a16`, `i8`, `i16`; 8 bits unless stated) |
 | `--data START-END` | Treat the inclusive range as data, repeatable; in either mode |
+| `--table START-END[:long][:a16][:i16]` | Treat the inclusive range as a table of code pointers and trace from each, repeatable; implies `--trace` |
 
 ### Linear and tracing mode
 
 By default decoding is linear from the first byte to the last, so data between code is decoded as if it were instructions. Ranges given with `--data` are printed as data instead.
 
-With `--trace` or `--entry` the disassembler follows the control flow instead. It starts at every `--entry` and at the interrupt vectors the image holds (`$FFFA`–`$FFFF`; on the 65C816 also the native vectors from `$FFE4`, all in bank zero, with 8-bit registers), and goes on through branches, `jmp`, `jsr`, `jsl` and `jml` to targets in the image and after every instruction that can go on. A path ends at `rts`, `rti`, `rtl`, `brk`, `stp`, `jam` and every jump through memory. Every byte no path reaches is printed as `.byte` data, eight to a line. Entries and targets get a generated label.
+With `--trace`, `--entry` or `--table` the disassembler follows the control flow instead. It starts at every `--entry`, at the pointers of every `--table` and at the interrupt vectors the image holds (`$FFFA`–`$FFFF`; on the 65C816 also the native vectors from `$FFE4`, all in bank zero, with 8-bit registers), and goes on through branches, `jmp`, `jsr`, `jsl` and `jml` to targets in the image and after every instruction that can go on. A path ends at `rts`, `rti`, `rtl`, `brk`, `stp`, `jam` and every jump through memory. Every byte no path reaches is printed as `.byte` data, eight to a line. Entries and targets get a generated label.
 
 ```sh
 mos65xx-disasm -c 65816 -a '$008000' --trace --source bank00.bin > bank00.s
 mos65xx-disasm -c 65816 -a '$018000' --entry '$018000:a16:i16' --data '$01c000-$01ffff' bank01.bin
 ```
 
-What tracing cannot see stays data, and needs an `--entry` to become code:
+What tracing cannot see stays data, and needs an `--entry` or a `--table` to become code:
 
 - targets of jumps through memory: `jmp ($1234)`, `jmp ($1234,x)`, jump tables, an address pushed for `rts` or `rtl`;
 - code behind data that a called routine skips on return (`jsr print` followed by its text): there the path runs on into the data, which `--data` prevents;
 - code entered only from another image, such as another bank.
 
-Where paths disagree, the first one wins and the other gets a warning on stderr: a path into the middle of an instruction or into marked data, an opcode the CPU level does not define, or on the 65C816 an instruction reached with other register widths than it was decoded with. At most 100 warnings are listed; the rest are counted. The given entries are followed before the vectors, so an `--entry` with explicit widths wins over a path from a vector.
+A table of code pointers, as a dispatcher reads it for `jmp ($1234,x)` or behind a call, is given with `--table START-END`. Its pointers are two bytes each, low byte first, an address in the bank of the image; with `:long` they are three bytes and carry their own bank. The range is printed as data and every pointer into the image becomes an entry, with the widths given as for `--entry`. A table without any such pointer gets a warning. A table behind a call is still where the path after the call runs into, which the warning for marked data then reports.
+
+Where paths disagree, the first one wins and the other gets a warning on stderr: a path into the middle of an instruction or into marked data, an opcode the CPU level does not define, or on the 65C816 an instruction reached with other register widths than it was decoded with. At most 100 warnings are listed; the rest are counted. Entries are followed first, then tables, then vectors, so an `--entry` with explicit widths wins over a path from a vector.
 
 On the 65C816 the register widths travel along each path from those of its entry, through `rep` and `sep`. A call is assumed to return with the widths it was made with, and `plp`, `rti` and `xce` are not followed.
 

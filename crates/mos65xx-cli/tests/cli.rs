@@ -453,6 +453,35 @@ fn tracing_end_to_end() {
 }
 
 #[test]
+fn tables_lead_to_code() {
+    let s = Scratch::new("pointers");
+    // A table at $1000 to the RTS at $1004 and to $2000, then an RTS that
+    // only the table reaches and a NOP that nothing reaches.
+    s.file("t.bin", [0x04, 0x10, 0x00, 0x20, 0x60, 0xEA]);
+    let out = s.run(DISASM, &["-a", "$1000", "--table", "$1000-$1003", "t.bin"]);
+    ok(&out);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "1000:  .byte $04,$10,$00,$20\nL1004:\n1004:  rts\n1005:  .byte $ea\n"
+    );
+    let out = s.run(DISASM, &["-a", "$1000", "--table", "$1002-$1003", "t.bin"]);
+    fails_with(&out, "no interrupt vector");
+    assert!(stderr(&out).contains("warning: --table $1002-$1003: no pointer leads into the image"));
+    fails_with(
+        &s.run(DISASM, &["--table", "0-1:a16", "t.bin"]),
+        "no register widths",
+    );
+    fails_with(
+        &s.run(DISASM, &["--table", "0-1:wide", "t.bin"]),
+        "unknown option 'wide'",
+    );
+    fails_with(
+        &s.run(DISASM, &["--entry", "0:long", "t.bin"]),
+        "unknown option 'long'",
+    );
+}
+
+#[test]
 fn no_run_replaces_a_file_it_reads() {
     let s = Scratch::new("reads");
     s.file("defs.inc", "V = 7\n");

@@ -68,27 +68,57 @@ struct Args {
     /// Treat START-END (inclusive) as data, never as code. Repeatable
     #[arg(long = "data", value_name = "START-END")]
     data: Vec<String>,
+
+    /// Treat START-END as a table of code pointers and trace from each
+    /// (implies --trace): two bytes each in the bank of the image, or
+    /// three with `:long`. Widths as for --entry. Repeatable
+    #[arg(long = "table", value_name = "START-END[:long][:a16][:i16]")]
+    tables: Vec<String>,
 }
 
 /// An `--entry` value: an address, then `a8`, `a16`, `i8` or `i16` each
 /// after a colon. Widths are 8 bits unless stated.
 fn parse_entry(text: &str, cpu: Cpu) -> Result<(u32, Widths), String> {
-    let mut parts = text.split(':');
-    let addr = parse_address(parts.next().unwrap_or_default())?;
+    let (addr, rest) = text.split_once(':').unwrap_or((text, ""));
+    let (widths, _) = parse_options(rest, cpu, false)?;
+    Ok((parse_address(addr)?, widths))
+}
+
+/// A `--table` value: `START-END`, then `long` and widths as for an
+/// entry, each after a colon.
+fn parse_table(text: &str, cpu: Cpu) -> Result<(u32, u32, bool, Widths), String> {
+    let (range, rest) = text.split_once(':').unwrap_or((text, ""));
+    let (start, end) = parse_range(range)?;
+    let (widths, long) = parse_options(rest, cpu, true)?;
+    Ok((start, end, long, widths))
+}
+
+fn parse_range(text: &str) -> Result<(u32, u32), String> {
+    let (start, end) = text.split_once('-').ok_or("expected START-END")?;
+    Ok((parse_address(start)?, parse_address(end)?))
+}
+
+/// Colon-separated widths, and `long` where `long_ok`.
+fn parse_options(text: &str, cpu: Cpu, long_ok: bool) -> Result<(Widths, bool), String> {
     let mut widths = Widths::default();
-    for part in parts {
-        if cpu != Cpu::M65816 {
-            return Err(format!("the {cpu} has no register widths to set"));
+    let mut long = false;
+    for part in text.split(':').filter(|p| !p.is_empty()) {
+        if part == "long" && long_ok {
+            long = true;
+            continue;
         }
         match part {
             "a8" => widths.a16 = false,
             "a16" => widths.a16 = true,
             "i8" => widths.x16 = false,
             "i16" => widths.x16 = true,
-            _ => return Err(format!("unknown width '{part}' (known: a8, a16, i8, i16)")),
+            _ => return Err(format!("unknown option '{part}' (known: a8, a16, i8, i16)")),
+        }
+        if cpu != Cpu::M65816 {
+            return Err(format!("the {cpu} has no register widths to set"));
         }
     }
-    Ok((addr, widths))
+    Ok((widths, long))
 }
 
 fn display(path: &Path) -> String {
@@ -150,23 +180,34 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     for text in &args.data {
-        let (start, end) = text
-            .split_once('-')
-            .ok_or_else(|| format!("--data {text}: expected START-END"))?;
-        let start = parse_address(start).map_err(|e| format!("--data {text}: {e}"))?;
-        let end = parse_address(end).map_err(|e| format!("--data {text}: {e}"))?;
+        let (start, end) = parse_range(text).map_err(|e| format!("--data {text}: {e}"))?;
         dis.add_data(start, end)
             .map_err(|e| format!("--data {text}: {e}"))?;
     }
-    if args.trace || !args.entries.is_empty() {
-        // Given entries first: where paths disagree, the first one wins.
+    if args.trace || !args.entries.is_empty() || !args.tables.is_empty() {
+        // Given entries first, then tables, then vectors: where paths
+        // disagree, the first one wins.
         for text in &args.entries {
             let (addr, widths) =
                 parse_entry(text, cpu).map_err(|e| format!("--entry {text}: {e}"))?;
             dis.add_entry(addr, widths)
                 .map_err(|e| format!("--entry {text}: {e}"))?;
         }
-        if dis.trace_vectors().is_empty() && args.entries.is_empty() {
+        let mut from_tables = 0;
+        for text in &args.tables {
+            let (start, end, long, widths) =
+                parse_table(text, cpu).map_err(|e| format!("--table {text}: {e}"))?;
+            let added = dis
+                .add_table(start, end, long, widths)
+                .map_err(|e| format!("--table {text}: {e}"))?;
+            if added == 0 {
+                report(format_args!(
+                    "warning: --table {text}: no pointer leads into the image"
+                ));
+            }
+            from_tables += added;
+        }
+        if dis.trace_vectors().is_empty() && args.entries.is_empty() && from_tables == 0 {
             return Err(
                 "--trace: the image holds no interrupt vector to start from; give --entry"
                     .to_string(),

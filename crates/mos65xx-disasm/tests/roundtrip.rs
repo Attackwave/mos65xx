@@ -185,6 +185,12 @@ fn pseudo_random_images_traced() {
             let at = origin + (random.next() % len as u64) as u32;
             dis.add_entry(at, widths).unwrap();
         }
+        if random.next().is_multiple_of(3) {
+            let start = origin + (random.next() % len as u64) as u32;
+            let end = (start + (random.next() % 12) as u32).min(cpu.max_address());
+            let long = random.next().is_multiple_of(2);
+            dis.add_table(start, end, long, Widths::default()).unwrap();
+        }
         if random.next().is_multiple_of(2) {
             let start = origin + (random.next() % len as u64) as u32;
             let end = (start + (random.next() % 8) as u32).min(cpu.max_address());
