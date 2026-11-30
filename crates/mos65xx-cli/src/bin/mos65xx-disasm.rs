@@ -9,7 +9,7 @@ use mos65xx_cli::{
 };
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
-use mos65xx_disasm::disassembler::{DisassembledLine, Disassembler, Error, Warning, address};
+use mos65xx_disasm::disassembler::{DisassembledLine, Disassembler, Error, Findings, address};
 use mos65xx_disasm::rom::{MAX_ROM_BYTES, Mapping, Rom};
 
 /// An image cannot be larger than the address space.
@@ -20,6 +20,8 @@ const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
 const COPIER_HEADER_BYTES: usize = 512;
 /// Warnings beyond this many are counted, not listed.
 const MAX_WARNINGS: usize = 100;
+/// Tables found beyond this many are counted, not listed.
+const MAX_NOTES: usize = 200;
 
 #[derive(Parser, Debug)]
 #[command(name = "mos65xx-disasm", version)]
@@ -86,6 +88,19 @@ struct Args {
     /// three with `:long`. Widths as for --entry. Repeatable
     #[arg(long = "table", value_name = "START-END[:long][:a16][:i16]")]
     tables: Vec<String>,
+
+    /// Trace (implies --trace) and follow the tables tracing finds: those
+    /// of `jmp (abs,x)` and `jsr (abs,x)`, and those behind calls to
+    /// routines that pull their return address and jump through memory.
+    /// Each table found is named on stderr as a --table option
+    #[arg(long)]
+    auto: bool,
+
+    /// Read every call to the routine at ADDR as followed by a table of
+    /// code pointers (implies --trace): two bytes each, or three with
+    /// `:long`. Repeatable
+    #[arg(long = "dispatch", value_name = "ADDR[:long]")]
+    dispatchers: Vec<String>,
 }
 
 /// What a run disassembles: one image, or a ROM of several.
@@ -101,7 +116,9 @@ trait Target {
         widths: Widths,
     ) -> Result<usize, Error>;
     fn trace_vectors(&mut self) -> Vec<u32>;
-    fn warnings(&self) -> Vec<Warning>;
+    fn find_tables(&mut self);
+    fn add_dispatch(&mut self, addr: u32, long: bool) -> Result<(), Error>;
+    fn findings(&self) -> Findings;
 }
 
 macro_rules! target {
@@ -128,8 +145,14 @@ macro_rules! target {
             fn trace_vectors(&mut self) -> Vec<u32> {
                 <$type>::trace_vectors(self)
             }
-            fn warnings(&self) -> Vec<Warning> {
-                <$type>::warnings(self)
+            fn find_tables(&mut self) {
+                <$type>::find_tables(self)
+            }
+            fn add_dispatch(&mut self, addr: u32, long: bool) -> Result<(), Error> {
+                <$type>::add_dispatch(self, addr, long)
+            }
+            fn findings(&self) -> Findings {
+                <$type>::findings(self)
             }
         }
     };
@@ -351,7 +374,12 @@ fn configure(target: &mut dyn Target, args: &Args, cpu: Cpu) -> Result<(), Strin
             .add_data(start, end)
             .map_err(|e| format!("--data {text}: {e}"))?;
     }
-    if !(args.trace || !args.entries.is_empty() || !args.tables.is_empty()) {
+    let traced = args.trace
+        || args.auto
+        || !args.entries.is_empty()
+        || !args.tables.is_empty()
+        || !args.dispatchers.is_empty();
+    if !traced {
         return Ok(());
     }
     // Given entries first, then tables, then vectors: where paths
@@ -376,12 +404,54 @@ fn configure(target: &mut dyn Target, args: &Args, cpu: Cpu) -> Result<(), Strin
         }
         from_tables += added;
     }
+    for text in &args.dispatchers {
+        let (addr, rest) = text.split_once(':').unwrap_or((text, ""));
+        let long = match rest {
+            "" => false,
+            "long" => true,
+            other => {
+                return Err(format!(
+                    "--dispatch {text}: unknown option '{other}' (known: long)"
+                ));
+            }
+        };
+        let addr = parse_address(addr).map_err(|e| format!("--dispatch {text}: {e}"))?;
+        target
+            .add_dispatch(addr, long)
+            .map_err(|e| format!("--dispatch {text}: {e}"))?;
+    }
+    if args.auto {
+        target.find_tables();
+    }
     if target.trace_vectors().is_empty() && args.entries.is_empty() && from_tables == 0 {
         return Err(
             "--trace: the image holds no interrupt vector to start from; give --entry".to_string(),
         );
     }
-    let warnings = target.warnings();
+    let found = target.findings();
+    for addr in &found.dispatchers {
+        report(format_args!(
+            "note: {} pulls its return address and jumps through memory: \
+             read as a dispatcher with a table behind each call",
+            address(*addr)
+        ));
+    }
+    for table in found.tables.iter().take(MAX_NOTES) {
+        report(format_args!(
+            "note: --table {}-{}{} (from {})",
+            address(table.start),
+            address(table.end),
+            if table.long { ":long" } else { "" },
+            address(table.from)
+        ));
+    }
+    if found.tables.len() > MAX_NOTES {
+        report(format_args!(
+            "note: {} more tables are not listed",
+            found.tables.len() - MAX_NOTES
+        ));
+    }
+    let warnings = found.warnings;
     for warning in warnings.iter().take(MAX_WARNINGS) {
         report(format_args!("warning: {warning}"));
     }

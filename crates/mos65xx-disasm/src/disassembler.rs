@@ -19,7 +19,9 @@
 //! code entered only from another image. More entries cover such places,
 //! and [`Disassembler::add_table`] reads them from a table of pointers;
 //! [`Disassembler::add_data`] marks data that a path would otherwise run
-//! into, in either mode.
+//! into, in either mode. [`Disassembler::find_tables`] lets tracing find
+//! the tables of `JMP (abs,X)` and of dispatchers itself, and
+//! [`Disassembler::add_dispatch`] names a dispatcher.
 //!
 //! Every line reassembles to the bytes it was decoded from. An opcode in a
 //! non-canonical alias slot is therefore printed as `.byte` data, and an
@@ -251,6 +253,7 @@ pub struct Disassembler {
     entries: Vec<(u32, Widths)>,
     /// Follow the control flow instead of decoding every byte.
     traced: bool,
+    hints: Hints,
 }
 
 impl Disassembler {
@@ -279,6 +282,7 @@ impl Disassembler {
             marked: Vec::new(),
             entries: Vec::new(),
             traced: false,
+            hints: Hints::default(),
         })
     }
 
@@ -411,10 +415,53 @@ impl Disassembler {
         added
     }
 
+    /// Switch to tracing mode and follow tables of code pointers that
+    /// tracing finds: the table a `JMP (abs,X)` or `JSR (abs,X)` jumps
+    /// through, read from its start, and the table behind a call to a
+    /// routine that looks like a dispatcher (see [`Findings::dispatchers`]).
+    /// A found table runs up to the first pointer that lies in code or
+    /// data or leads where code cannot start, and is printed as data.
+    pub fn find_tables(&mut self) {
+        self.traced = true;
+        self.hints.tables = true;
+    }
+
+    /// Switch to tracing mode and read every call to the routine at
+    /// `addr` as followed by a table of code pointers (three bytes each
+    /// with `long`, else two in the bank of the table) instead of code,
+    /// as [`Disassembler::find_tables`] reads one.
+    pub fn add_dispatch(&mut self, addr: u32, long: bool) -> Result<(), Error> {
+        if addr > self.cpu.max_address() {
+            return Err(Error::NoSuchAddress {
+                address: addr,
+                cpu: self.cpu,
+            });
+        }
+        self.traced = true;
+        self.hints.dispatchers.push((addr, long));
+        Ok(())
+    }
+
     /// What tracing found questionable, ordered by address, one warning
     /// per address. Empty in linear mode.
     pub fn warnings(&self) -> Vec<Warning> {
         self.layout().warnings
+    }
+
+    /// The warnings, tables and dispatchers tracing found. Empty in
+    /// linear mode.
+    pub fn findings(&self) -> Findings {
+        let Layout {
+            warnings,
+            tables,
+            dispatchers,
+            ..
+        } = self.layout();
+        Findings {
+            warnings,
+            tables,
+            dispatchers,
+        }
     }
 
     /// The offset of `addr` in the image, if the image holds it.
@@ -433,7 +480,7 @@ impl Disassembler {
                 marked,
             };
             let resolve = |addr| self.offset(addr).map(|off| (0, off));
-            trace(self.cpu, &[segment], &self.entries, resolve).remove(0)
+            trace(self.cpu, &[segment], &self.entries, &self.hints, resolve).remove(0)
         } else {
             self.linear(&marked)
         }
@@ -485,8 +532,7 @@ impl Disassembler {
         }
         Layout {
             starts,
-            targets: Vec::new(),
-            warnings: Vec::new(),
+            ..Layout::default()
         }
     }
 
@@ -666,11 +712,52 @@ impl Disassembler {
 const DATA_PER_LINE: usize = 8;
 
 /// The instruction starts of an image with the widths they are decoded
-/// with, the flow targets tracing found, and its warnings.
+/// with, the flow targets tracing found, its warnings, and the tables
+/// and dispatchers it found.
+#[derive(Default)]
 pub(crate) struct Layout {
     starts: Vec<Option<Widths>>,
     targets: Vec<u32>,
     pub warnings: Vec<Warning>,
+    pub tables: Vec<Table>,
+    pub dispatchers: Vec<u32>,
+}
+
+/// A table of code pointers that tracing found and followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Table {
+    /// The first and last byte of the table.
+    pub start: u32,
+    pub end: u32,
+    /// Three-byte pointers with their bank, instead of two.
+    pub long: bool,
+    /// The instruction that leads to it: a `JMP (abs,X)` or `JSR (abs,X)`
+    /// through it, or a call to a dispatcher that it follows.
+    pub from: u32,
+}
+
+/// What tracing found besides the lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Findings {
+    /// Ordered by address, one per address.
+    pub warnings: Vec<Warning>,
+    /// In the order they were found.
+    pub tables: Vec<Table>,
+    /// Routines that look like dispatchers: they pull the return address
+    /// of their call, then jump through memory.
+    pub dispatchers: Vec<u32>,
+}
+
+/// How tracing looks for code that only a table leads to.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hints {
+    /// Follow the tables of `JMP (abs,X)` and `JSR (abs,X)`, and tables
+    /// behind calls to routines that look like dispatchers.
+    pub tables: bool,
+    /// Routines whose calls are followed by a table, with long pointers
+    /// when true.
+    pub dispatchers: Vec<(u32, bool)>,
 }
 
 /// The register widths after `d`, which started with `widths`.
@@ -848,6 +935,10 @@ const MAX_DEPTH: usize = 64;
 /// The most states all searches of one trace visit together. Beyond
 /// that, a call is assumed to keep the widths, and says so.
 const MAX_WALKS: usize = 1 << 24;
+/// The most instructions looked at to tell a dispatcher.
+const MAX_PEEK: usize = 32;
+/// The most pointers read from one table found by tracing.
+const MAX_TABLE: usize = 256;
 
 /// A routine's return widths depend on the return of a pending call,
 /// at this segment and offset.
@@ -869,6 +960,15 @@ struct Tracer<'a, R> {
     /// The searches under way, against recursion.
     active: HashSet<(u32, Widths)>,
     walked: usize,
+    /// Look for tables, see [`Hints`].
+    tables: bool,
+    /// The routines given as dispatchers, with long pointers when true.
+    dispatch: HashMap<(usize, usize), bool>,
+    /// Routines checked for whether they look like dispatchers, see
+    /// [`Tracer::peek`].
+    peeked: HashMap<(usize, usize), Option<Option<bool>>>,
+    /// The bytes marked as data, and the tables found, per segment.
+    marked: Vec<Vec<bool>>,
 }
 
 /// Follow the control flow from `entries` through `segments`, which
@@ -890,18 +990,27 @@ pub(crate) fn trace(
     cpu: Cpu,
     segments: &[Segment],
     entries: &[(u32, Widths)],
+    hints: &Hints,
     resolve: impl Fn(u32) -> Option<(usize, usize)>,
 ) -> Vec<Layout> {
+    let dispatch = hints
+        .dispatchers
+        .iter()
+        .filter_map(|&(addr, long)| Some((resolve(addr)?, long)))
+        .collect();
     let mut tracer = Tracer {
         cpu,
         segments,
         resolve,
+        tables: hints.tables,
+        dispatch,
+        peeked: HashMap::new(),
+        marked: segments.iter().map(|s| s.marked.clone()).collect(),
         layouts: segments
             .iter()
             .map(|s| Layout {
                 starts: vec![None; s.data.len()],
-                targets: Vec::new(),
-                warnings: Vec::new(),
+                ..Layout::default()
             })
             .collect(),
         code: segments.iter().map(|s| vec![false; s.data.len()]).collect(),
@@ -942,8 +1051,12 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             let Some((s, off)) = (self.resolve)(addr) else {
                 continue;
             };
-            let (segment, layout, code) =
-                (&self.segments[s], &mut self.layouts[s], &mut self.code[s]);
+            let (segment, layout, code, marked) = (
+                &self.segments[s],
+                &mut self.layouts[s],
+                &mut self.code[s],
+                &self.marked[s],
+            );
             let at = segment.origin + off as u32;
             if named {
                 layout.targets.push(at);
@@ -961,7 +1074,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 continue;
             }
             let Some(d) = decode(segment.data, off, addr, self.cpu, widths) else {
-                warnings.push(if segment.marked[off] {
+                warnings.push(if marked[off] {
                     Warning::IntoData { address: at }
                 } else if code[off] {
                     Warning::Overlap { address: at }
@@ -971,7 +1084,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 continue;
             };
             let end = off + d.bytes.len();
-            if segment.marked[off..end].contains(&true) {
+            if marked[off..end].contains(&true) {
                 warnings.push(Warning::IntoData { address: at });
                 continue;
             }
@@ -983,6 +1096,18 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             code[off..end].fill(true);
             let next = state.after(&d);
             let (target, falls_through) = flow(&d);
+            if let Some(callee) = target.filter(|_| is_call(&d))
+                && let Some(sizes) = self.dispatches(callee, next.widths)
+            {
+                // The routine goes on through the table behind the call.
+                self.work.push((callee, State::new(next.widths), true));
+                self.read_table(following(&d), sizes, next.widths, s, at);
+                continue;
+            }
+            if self.tables && d.mode == Mode::IndirectX {
+                let table = d.addr & !0xFFFF | operand(&d);
+                self.read_table(table, &[2], next.widths, s, at);
+            }
             // Only the 65816 can change widths in a routine.
             let call = target.filter(|_| self.cpu == Cpu::M65816 && is_call(&d));
             if let Some(target) = target {
@@ -1007,6 +1132,168 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 }
             }
         }
+    }
+
+    /// The pointer sizes to try for the table behind a call to `callee`,
+    /// if it is a dispatcher: given, or found to look like one.
+    fn dispatches(&mut self, callee: u32, widths: Widths) -> Option<&'static [u32]> {
+        let place = (self.resolve)(callee)?;
+        if let Some(&long) = self.dispatch.get(&place) {
+            return Some(if long { &[3] } else { &[2] });
+        }
+        if !self.tables {
+            return None;
+        }
+        let found = match self.peeked.get(&place) {
+            Some(&found) => found,
+            None => {
+                let found = self.peek(callee, widths);
+                self.peeked.insert(place, found);
+                if found.is_some() {
+                    let (s, off) = place;
+                    let at = self.segments[s].origin + off as u32;
+                    self.layouts[s].dispatchers.push(at);
+                }
+                found
+            }
+        };
+        Some(match found? {
+            Some(true) => &[3],
+            Some(false) => &[2],
+            // Only the 65816 has long pointers.
+            None if self.cpu == Cpu::M65816 => &[2, 3],
+            None => &[2],
+        })
+    }
+
+    /// Whether the routine at `addr` looks like a dispatcher: it pulls
+    /// more than it pushed, so the address its call pushed, and then
+    /// leaves through a jump through memory, within its first
+    /// instructions and without a call or a return. Branches are assumed
+    /// not taken. If so, whether its pointers are long: the loads through
+    /// a pointer with Y read more than two bytes; unknown when it reads
+    /// none that way.
+    fn peek(&self, mut addr: u32, widths: Widths) -> Option<Option<bool>> {
+        let mut state = State::new(widths);
+        let mut depth = 0i32;
+        let mut pulled = false;
+        let mut read = 0;
+        for _ in 0..MAX_PEEK {
+            let (s, off) = (self.resolve)(addr)?;
+            let d = decode(self.segments[s].data, off, addr, self.cpu, state.widths)?;
+            if d.mnemonic == "lda" && matches!(d.mode, Mode::IndirectIndexed | Mode::IndirectLongY)
+            {
+                read += if state.widths.a16 { 2 } else { 1 };
+            }
+            match d.mnemonic {
+                "pla" | "plx" | "ply" | "plp" | "plb" | "pld" => {
+                    depth -= 1;
+                    pulled |= depth < 0;
+                }
+                "pha" | "phx" | "phy" | "php" | "phb" | "phd" | "phk" | "pea" | "pei" | "per" => {
+                    depth += 1;
+                }
+                _ => {}
+            }
+            let (to, falls_through) = flow(&d);
+            if matches!(d.mnemonic, "jmp" | "jml")
+                && matches!(
+                    d.mode,
+                    Mode::Indirect | Mode::IndirectX | Mode::AbsoluteIndirectLong
+                )
+            {
+                return pulled.then_some((read > 0).then_some(read > 2));
+            }
+            if is_call(&d) || (to.is_none() && !falls_through) {
+                return None;
+            }
+            state = state.after(&d);
+            addr = match (to, falls_through) {
+                (Some(to), false) => to,
+                _ => following(&d),
+            };
+        }
+        None
+    }
+
+    /// Read the table of code pointers at `start`, which the instruction
+    /// at `from` in segment `segment` leads to, with the pointer size of
+    /// `sizes` whose pointers cover the most bytes (two bytes on a tie):
+    /// mark it as data, and trace its targets with `widths`.
+    fn read_table(&mut self, start: u32, sizes: &[u32], widths: Widths, segment: usize, from: u32) {
+        let Some((size, targets)) = sizes
+            .iter()
+            .map(|&size| (size, self.table_targets(start, size, widths)))
+            .max_by_key(|(size, targets)| (targets.len() * *size as usize, *size == 2))
+        else {
+            return;
+        };
+        let Some((s, off)) = (self.resolve)(start).filter(|_| !targets.is_empty()) else {
+            return;
+        };
+        let len = size * targets.len() as u32;
+        for addr in start..start + len {
+            if let Some((s, off)) = (self.resolve)(addr) {
+                self.marked[s][off] = true;
+            }
+        }
+        let first = self.segments[s].origin + off as u32;
+        self.layouts[segment].tables.push(Table {
+            start: first,
+            end: first + len - 1,
+            long: size == 3,
+            from,
+        });
+        for target in targets.into_iter().rev() {
+            self.work.push((target, State::new(widths), true));
+        }
+    }
+
+    /// The targets of the table at `start` with pointers of `size` bytes:
+    /// up to the first pointer that lies in code, in data or outside the
+    /// bank, or that leads somewhere code cannot start. A two-byte
+    /// pointer is an address in the bank of the table.
+    fn table_targets(&self, start: u32, size: u32, widths: Widths) -> Vec<u32> {
+        let mut targets = Vec::new();
+        while targets.len() < MAX_TABLE {
+            let at = start + size * targets.len() as u32;
+            if (at & 0xFFFF) + size > 0x1_0000 {
+                break;
+            }
+            let mut value = 0;
+            for addr in (at..at + size).rev() {
+                match (self.resolve)(addr) {
+                    Some((s, off)) if !self.code[s][off] && !self.marked[s][off] => {
+                        value = value << 8 | u32::from(self.segments[s].data[off]);
+                    }
+                    _ => return targets,
+                }
+            }
+            let target = if size == 3 {
+                value
+            } else {
+                start & !0xFFFF | value
+            };
+            if (start..at + size).contains(&target) || !self.may_start_code(target, widths) {
+                break;
+            }
+            targets.push(target);
+        }
+        targets
+    }
+
+    /// Whether code can start at `target`: a byte the segments hold, not
+    /// marked as data and not inside an instruction, that decodes to an
+    /// instruction other than one that stops or traps.
+    fn may_start_code(&self, target: u32, widths: Widths) -> bool {
+        let Some((s, off)) = (self.resolve)(target) else {
+            return false;
+        };
+        if self.marked[s][off] || (self.code[s][off] && self.layouts[s].starts[off].is_none()) {
+            return false;
+        }
+        decode(self.segments[s].data, off, target, self.cpu, widths)
+            .is_some_and(|d| !matches!(d.mnemonic, "brk" | "cop" | "wdm" | "stp" | "jam"))
     }
 
     /// Take the latest pending call, or the call its routine waits on,
@@ -1132,6 +1419,14 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     }
 }
 
+/// The operand bytes of `d` as one number, low byte first.
+fn operand(d: &Decoded) -> u32 {
+    d.bytes[1..]
+        .iter()
+        .rev()
+        .fold(0, |value, byte| value << 8 | u32::from(*byte))
+}
+
 /// Whether `d` calls a routine that returns behind it.
 fn is_call(d: &Decoded) -> bool {
     matches!(d.mnemonic, "jsr" | "jsl")
@@ -1149,12 +1444,7 @@ fn following(d: &Decoded) -> u32 {
 /// is assumed to return.
 fn flow(d: &Decoded) -> (Option<u32>, bool) {
     let bank = d.addr & !0xFFFF;
-    let operand = || {
-        d.bytes[1..]
-            .iter()
-            .rev()
-            .fold(0, |value, byte| value << 8 | u32::from(*byte))
-    };
+    let operand = || operand(d);
     match (d.mnemonic, d.mode) {
         // PER pushes an address; it does not go there.
         ("per", _) => (None, true),
@@ -1569,6 +1859,80 @@ L0809:
             &entry,
         );
         assert!(d.warnings().is_empty());
+    }
+
+    #[test]
+    fn tracing_finds_tables() {
+        let entry = [(0x8000, Widths::default())];
+        // JMP ($8003,X) through a table to RTS and NOP; RTS. The third
+        // word points outside the image and ends the table.
+        let data = [0x7C, 0x03, 0x80, 0x07, 0x80, 0x08, 0x80, 0x60, 0xEA, 0x60];
+        let mut d = traced(&data, 0x8000, Cpu::M65C02, &entry);
+        d.find_tables();
+        assert_eq!(
+            texts(&d),
+            [
+                "jmp ($8003,x)",
+                ".byte $07,$80,$08,$80",
+                "rts",
+                "nop",
+                "rts"
+            ]
+        );
+        let table = Table {
+            start: 0x8003,
+            end: 0x8006,
+            long: false,
+            from: 0x8000,
+        };
+        assert_eq!(d.findings().tables, [table]);
+
+        // JSR to a dispatcher that pulls its return address and jumps
+        // through the pointer after it; the words behind the call lead
+        // to two RTS, and $0000 ends the table.
+        let mut data = vec![0x20, 0x10, 0x80, 0x0A, 0x80, 0x0B, 0x80, 0x00, 0x00, 0x00];
+        data.extend([0x60, 0x60, 0x00, 0x00, 0x00, 0x00]);
+        data.extend([
+            0x68, 0x85, 0x00, 0x68, 0x85, 0x01, 0xA0, 0x01, 0xB1, 0x00, 0x85, 0x02, 0xC8, 0xB1,
+            0x00, 0x85, 0x03, 0x6C, 0x02, 0x00,
+        ]);
+        let mut d = traced(&data, 0x8000, Cpu::M6502, &entry);
+        assert_eq!(texts(&d)[1], "asl a");
+        d.find_tables();
+        let found = d.findings();
+        assert_eq!(found.dispatchers, [0x8010]);
+        assert_eq!(
+            found.tables,
+            [Table {
+                from: 0x8000,
+                ..table
+            }]
+        );
+        let lines = d.disassemble();
+        assert_eq!(lines[1].text, ".byte $0a,$80,$0b,$80,$00,$00,$00");
+        assert_eq!(lines[2].text, "rts");
+
+        // A dispatcher given with long pointers on the 65816; $60FFFF is
+        // outside the image and ends the table.
+        let mut data = vec![0x22, 0x10, 0x80, 0x00, 0x09, 0x80, 0x00, 0xFF, 0xFF, 0x60];
+        data.extend([0; 6]);
+        data.push(0x6B);
+        let mut d = traced(&data, 0x8000, Cpu::M65816, &entry);
+        d.add_dispatch(0x8010, true).unwrap();
+        let found = d.findings();
+        assert!(found.dispatchers.is_empty());
+        assert_eq!(
+            found.tables,
+            [Table {
+                start: 0x8004,
+                end: 0x8006,
+                long: true,
+                from: 0x8000
+            }]
+        );
+        assert_eq!(texts(&d)[1..3], [".byte $09,$80,$00,$ff,$ff", "rts"]);
+        assert!(d.add_dispatch(0x1_0000, false).is_ok());
+        assert!(d.add_dispatch(0x100_0000, false).is_err());
     }
 
     #[test]

@@ -482,6 +482,47 @@ fn tables_lead_to_code() {
 }
 
 #[test]
+fn auto_follows_the_tables_it_finds() {
+    let s = Scratch::new("auto");
+    // JMP ($8003,X) through a table to RTS and NOP; RTS.
+    s.file(
+        "j.bin",
+        [0x7C, 0x03, 0x80, 0x07, 0x80, 0x08, 0x80, 0x60, 0xEA, 0x60],
+    );
+    let args = ["-c", "65c02", "-a", "$8000", "--entry", "$8000", "j.bin"];
+    let out = s.run(DISASM, &[&["--auto"][..], &args].concat());
+    ok(&out);
+    assert!(stderr(&out).contains("note: --table $8003-$8006 (from $8000)\n"));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("8003:  .byte $07,$80,$08,$80\nL8007:\n8007:  rts\n"),
+        "{text}"
+    );
+    // Without --auto the table stays unknown.
+    let out = s.run(DISASM, &args);
+    ok(&out);
+    assert!(!stderr(&out).contains("note:"));
+    // A given dispatcher: its calls are followed by a table.
+    s.file("d.bin", [0x20, 0x06, 0x80, 0x07, 0x80, 0x60, 0x60, 0x60]);
+    let args = [
+        "-a",
+        "$8000",
+        "--entry",
+        "$8000",
+        "--dispatch",
+        "$8006",
+        "d.bin",
+    ];
+    let out = s.run(DISASM, &args);
+    ok(&out);
+    assert!(stderr(&out).contains("note: --table $8003-$8004 (from $8000)\n"));
+    fails_with(
+        &s.run(DISASM, &["--dispatch", "$8006:wide", "d.bin"]),
+        "unknown option 'wide' (known: long)",
+    );
+}
+
+#[test]
 fn a_rom_is_traced_across_its_banks() {
     let s = Scratch::new("rom");
     // A copier header, then a LoROM of two pieces: reset at $00:8000
@@ -525,11 +566,16 @@ fn a_rom_is_traced_across_its_banks() {
         &s.run(DISASM, &["--map", "exhirom", "game.smc"]),
         "unknown mapping",
     );
-    // The ROM has no internal header to tell its mapping by.
+    // Neither place has a header or a reset vector into the ROM area.
+    s.file("blank.smc", vec![0u8; 0x10000]);
     fails_with(
-        &s.run(DISASM, &["--map", "auto", "--trace", "game.smc"]),
+        &s.run(DISASM, &["--map", "auto", "blank.smc"]),
         "give --map lorom or --map hirom",
     );
+    // No header, but only the LoROM place has a reset vector.
+    let out = s.run(DISASM, &["--map", "auto", "--trace", "game.smc"]);
+    ok(&out);
+    assert!(stderr(&out).contains("note: --map auto: lorom"));
     // With a LoROM header after the copier header: map mode $20, a
     // 64K size, a title, and the checksum pair.
     let mut named = rom.clone();

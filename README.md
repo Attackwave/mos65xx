@@ -311,13 +311,15 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `--entry ADDR[:a16][:i16]` | Trace from this address, repeatable; implies `--trace`. On the 65C816 the register widths there can follow (`a8`, `a16`, `i8`, `i16`; 8 bits unless stated) |
 | `--data START-END` | Treat the inclusive range as data, repeatable; in either mode |
 | `--table START-END[:long][:a16][:i16]` | Treat the inclusive range as a table of code pointers and trace from each, repeatable; implies `--trace` |
+| `--auto` | Trace and follow the tables tracing finds itself (see below); implies `--trace` |
+| `--dispatch ADDR[:long]` | Read every call to the routine at `ADDR` as followed by a table of code pointers, repeatable; implies `--trace` |
 | `--map lorom\|hirom\|auto` | Read the input as a whole 65C816 cartridge ROM; `auto` reads the mapping from its internal header; conflicts with `-a` (see below) |
 
 ### Linear and tracing mode
 
 By default decoding is linear from the first byte to the last, so data between code is decoded as if it were instructions. Ranges given with `--data` are printed as data instead.
 
-With `--trace`, `--entry` or `--table` the disassembler follows the control flow instead. It starts at every `--entry`, at the pointers of every `--table` and at the interrupt vectors the image holds (`$FFFA`–`$FFFF`; on the 65C816 also the native vectors from `$FFE4`, all in bank zero, with 8-bit registers), and goes on through branches, `jmp`, `jsr`, `jsl` and `jml` to targets in the image and after every instruction that can go on. A path ends at `rts`, `rti`, `rtl`, `brk`, `stp`, `jam` and every jump through memory. Every byte no path reaches is printed as `.byte` data, eight to a line. Entries and targets get a generated label.
+With `--trace`, `--entry`, `--table`, `--auto` or `--dispatch` the disassembler follows the control flow instead. It starts at every `--entry`, at the pointers of every `--table` and at the interrupt vectors the image holds (`$FFFA`–`$FFFF`; on the 65C816 also the native vectors from `$FFE4`, all in bank zero, with 8-bit registers), and goes on through branches, `jmp`, `jsr`, `jsl` and `jml` to targets in the image and after every instruction that can go on. A path ends at `rts`, `rti`, `rtl`, `brk`, `stp`, `jam` and every jump through memory. Every byte no path reaches is printed as `.byte` data, eight to a line. Entries and targets get a generated label.
 
 ```sh
 mos65xx-disasm -c 65816 -a '$008000' --trace --source bank00.bin > bank00.s
@@ -330,7 +332,16 @@ What tracing cannot see stays data, and needs an `--entry` or a `--table` to bec
 - code behind data that a called routine skips on return (`jsr print` followed by its text): there the path runs on into the data, which `--data` prevents;
 - code entered only from another image, such as another bank, unless the whole ROM is read with `--map`.
 
-A table of code pointers, as a dispatcher reads it for `jmp ($1234,x)` or behind a call, is given with `--table START-END`. Its pointers are two bytes each, low byte first, an address in the bank of the image; with `:long` they are three bytes and carry their own bank. The range is printed as data and every pointer into the image becomes an entry, with the widths given as for `--entry`. A table without any such pointer gets a warning. A table behind a call is still where the path after the call runs into, which the warning for marked data then reports.
+`--auto` finds the most common of these tables itself (see below).
+
+A table of code pointers, as a dispatcher reads it for `jmp ($1234,x)` or behind a call, is given with `--table START-END`. Its pointers are two bytes each, low byte first, an address in the bank of the image; with `:long` they are three bytes and carry their own bank. The range is printed as data and every pointer into the image becomes an entry, with the widths given as for `--entry`. A table without any such pointer gets a warning. A table behind a call is still where the path after the call runs into, which the warning for marked data then reports; `--dispatch` avoids that.
+
+`--auto` lets tracing find such tables itself, while it runs:
+
+- `jmp (abs,x)` and `jsr (abs,x)` (65C02, 65C816) read their table from `abs`, with two-byte pointers in the bank of the code.
+- A routine that pulls more than it pushed, and so the return address of its call, and then leaves through a jump through memory (`jmp (abs)`, `jmp (abs,x)`, `jml [abs]`) within its first 32 instructions is taken for a dispatcher: the bytes behind every call to it are its table, not code. Its pointers are three bytes when its loads through a pointer with `y` read more than two bytes, two when they read fewer; where it reads none that way, the size whose pointers cover more bytes wins, two on a tie. `--dispatch ADDR[:long]` names a dispatcher this misses, or fixes the size.
+
+A found table runs from its start up to the first pointer that lies in code, in marked data or outside the bank, or that leads into the table, outside the image, into the middle of an instruction, or to `brk`, `cop`, `wdm`, `stp` or `jam`; at most 256 pointers. Its targets are traced with the register widths of the path that found it, and its bytes become data. stderr names each found dispatcher and each table as the `--table` option that gives it, so a run can be checked and pinned down. Where a table runs on into bytes that are not pointers, their targets are traced as code; the overlap and data warnings of other paths there are the sign of it. A table that only a pointer in RAM, an index other than zero at the start, or code made at run time leads to stays unknown.
 
 Where paths disagree, the first one wins and the other gets a warning on stderr: a path into the middle of an instruction or into marked data, an opcode the CPU level does not define, or on the 65C816 an instruction reached with other register widths than it was decoded with. At most 100 warnings are listed; the rest are counted. Entries are followed first, then tables, then vectors, so an `--entry` with explicit widths wins over a path from a vector.
 
@@ -346,7 +357,7 @@ The length of an immediate operand depends on register widths that only the runn
 
 ### Cartridge ROMs
 
-`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. `--map auto` reads the mapping from the internal header at `$7FC0` (LoROM) or `$FFC0` (HiROM) of the ROM, and names it on stderr: a candidate counts its map mode, a checksum that matches its complement and the ROM, a size byte that fits, and a printable title, and is out where its reset vector points below `$8000`. A ROM hack with a stale checksum is still told by the rest. Where neither candidate wins clearly, the run fails and asks for the mapping. The mapping cuts the ROM into the pieces the cartridge places in the address space:
+`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. `--map auto` reads the mapping from the internal header at `$7FC0` (LoROM) or `$FFC0` (HiROM) of the ROM, and names it on stderr: a candidate counts its map mode, a checksum that matches its complement and the ROM, a size byte that fits, and a printable title, and is out where its reset vector points below `$8000`. A ROM hack with a stale checksum is still told by the rest, and where only one candidate has a reset vector into the ROM area, it wins on that alone. Where neither wins clearly, the run fails and asks for the mapping. Coprocessor games (SuperFX, SA-1) and Satellaview dumps are read as plain LoROM or HiROM at best; code that runs on a coprocessor is not 65C816 code. The mapping cuts the ROM into the pieces the cartridge places in the address space:
 
 | Mapping | Pieces | Mirrors that reach them |
 |---------|--------|-------------------------|
@@ -360,7 +371,7 @@ Each piece is disassembled as an image of its own, at the address of its first b
 With `--source`, `-o` names a directory, created if missing, that receives one file per piece, `bank_00.s`, `bank_01.s` and so on, named after the bank of the piece. Each file assembles back to its piece on its own; in order the pieces are the ROM without its header. Operands into other pieces keep their numeric address, so the files do not depend on each other. Without `--source` the listing runs through all pieces.
 
 ```sh
-mos65xx-disasm --map auto --trace --source -o game game.smc
+mos65xx-disasm --map auto --auto --source -o game game.smc
 for f in game/bank_*.s; do mos65xx-asm -c 65816 "$f" -o "${f%.s}.bin"; done
 cat game/bank_*.bin > again.sfc   # the ROM without its copier header
 ```

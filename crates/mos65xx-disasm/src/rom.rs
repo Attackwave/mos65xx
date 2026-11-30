@@ -16,7 +16,7 @@ use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 
 use crate::disassembler::{
-    DisassembledLine, Disassembler, Error, Segment, Warning, trace, vector_targets,
+    DisassembledLine, Disassembler, Error, Findings, Hints, Segment, Warning, trace, vector_targets,
 };
 
 /// The largest ROM: what both mappings place without extension chips.
@@ -75,19 +75,19 @@ impl Mapping {
     /// The mapping the internal header of `rom` (without a copier
     /// header) names, if the header tells: the checksum and its
     /// complement, the map mode, the size, the title and a reset vector
-    /// into the ROM area count for each candidate, and one has to win.
-    /// A header that a ROM hack left with a stale checksum still counts
-    /// through the rest.
+    /// into the ROM area count for each candidate, and one has to win
+    /// with a minimum score. A header that a ROM hack left with a stale checksum
+    /// still counts through the rest. Where only one candidate has a
+    /// reset vector into the ROM area at all, it wins on that alone.
     pub fn detect(rom: &[u8]) -> Option<Mapping> {
-        let lo = header_score(rom, Mapping::LoRom);
-        let hi = header_score(rom, Mapping::HiRom);
-        match (lo, hi) {
-            (Some(lo), hi) if lo >= MIN_SCORE && hi.is_none_or(|hi| lo > hi) => {
-                Some(Mapping::LoRom)
-            }
-            (lo, Some(hi)) if hi >= MIN_SCORE && lo.is_none_or(|lo| hi > lo) => {
-                Some(Mapping::HiRom)
-            }
+        match (
+            header_score(rom, Mapping::LoRom),
+            header_score(rom, Mapping::HiRom),
+        ) {
+            (Some(_), None) => Some(Mapping::LoRom),
+            (None, Some(_)) => Some(Mapping::HiRom),
+            (Some(lo), Some(hi)) if lo >= MIN_SCORE && lo > hi => Some(Mapping::LoRom),
+            (Some(lo), Some(hi)) if hi >= MIN_SCORE && hi > lo => Some(Mapping::HiRom),
             _ => None,
         }
     }
@@ -164,6 +164,7 @@ pub struct Rom {
     pieces: Vec<Disassembler>,
     entries: Vec<(u32, Widths)>,
     traced: bool,
+    hints: Hints,
 }
 
 impl Rom {
@@ -183,6 +184,7 @@ impl Rom {
             pieces,
             entries: Vec::new(),
             traced: false,
+            hints: Hints::default(),
         })
     }
 
@@ -284,6 +286,38 @@ impl Rom {
         added
     }
 
+    /// Follow the tables tracing finds, as [`Disassembler::find_tables`]
+    /// does, across the pieces.
+    pub fn find_tables(&mut self) {
+        self.traced = true;
+        self.hints.tables = true;
+    }
+
+    /// Read calls to the routine at `addr`, any address the mapping
+    /// places in the ROM, as followed by a table, as
+    /// [`Disassembler::add_dispatch`] does.
+    pub fn add_dispatch(&mut self, addr: u32, long: bool) -> Result<(), Error> {
+        if self.locate(addr).is_none() {
+            return Err(Error::OutsideImage(addr));
+        }
+        self.traced = true;
+        self.hints.dispatchers.push((addr, long));
+        Ok(())
+    }
+
+    /// The warnings, tables and dispatchers tracing found across the
+    /// pieces, as [`Disassembler::findings`] gives them.
+    pub fn findings(&self) -> Findings {
+        let mut found = Findings::default();
+        for layout in self.layouts().into_iter().flatten() {
+            found.warnings.extend(layout.warnings);
+            found.tables.extend(layout.tables);
+            found.dispatchers.extend(layout.dispatchers);
+        }
+        found.warnings.sort_by_key(Warning::address);
+        found
+    }
+
     fn layouts(&self) -> Option<Vec<crate::disassembler::Layout>> {
         if !self.traced {
             return None;
@@ -297,22 +331,19 @@ impl Rom {
                 marked: p.marked(),
             })
             .collect();
-        Some(trace(Cpu::M65816, &segments, &self.entries, |addr| {
-            self.locate(addr)
-        }))
+        Some(trace(
+            Cpu::M65816,
+            &segments,
+            &self.entries,
+            &self.hints,
+            |addr| self.locate(addr),
+        ))
     }
 
     /// What tracing found questionable, ordered by address. Empty
     /// without tracing.
     pub fn warnings(&self) -> Vec<Warning> {
-        let mut warnings: Vec<Warning> = self
-            .layouts()
-            .into_iter()
-            .flatten()
-            .flat_map(|layout| layout.warnings)
-            .collect();
-        warnings.sort_by_key(Warning::address);
-        warnings
+        self.findings().warnings
     }
 
     /// The lines of every piece, in the order of the ROM.
@@ -431,6 +462,10 @@ mod tests {
         let mut ram = lo.clone();
         ram[0x7FFD] = 0x12;
         assert_eq!(Mapping::detect(&ram), None);
+        // An empty header, but only one place has a reset vector.
+        let mut bare = vec![0; 0x2_0000];
+        bare[0x7FFD] = 0x80;
+        assert_eq!(Mapping::detect(&bare), Some(Mapping::LoRom));
         assert_eq!(Mapping::detect(&[0; 0x100]), None);
         // Two headers, each with all but the checksum right: no guess.
         let mut both = lo.clone();
