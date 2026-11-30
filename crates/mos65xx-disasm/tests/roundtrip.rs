@@ -6,6 +6,7 @@ use mos65xx_asm::output::generate_binary;
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::Disassembler;
+use mos65xx_disasm::rom::{Mapping, Rom};
 
 const CPUS: [Cpu; 4] = [Cpu::M6502, Cpu::M65C02, Cpu::M6502X, Cpu::M65816];
 
@@ -197,5 +198,48 @@ fn pseudo_random_images_traced() {
             dis.add_data(start, end).unwrap();
         }
         check(&dis, cpu, origin, &image);
+    }
+}
+
+/// A ROM of arbitrary bytes traced across its pieces from arbitrary
+/// addresses the mapping places it at: every piece assembles back.
+#[test]
+fn pseudo_random_roms_traced() {
+    let mut random = Random(0xBB67_AE85_84CA_A73B);
+    for round in 0..12 {
+        let mapping = if round % 2 == 0 {
+            Mapping::LoRom
+        } else {
+            Mapping::HiRom
+        };
+        let len = 0x8000 * 3 + (random.next() % 0x100) as usize;
+        let data: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut rom = Rom::new(&data, mapping).unwrap();
+        rom.trace_vectors();
+        for _ in 0..16 {
+            // Any bank and address; most are not in the ROM.
+            let addr = (random.next() as u32) & 0xFF_FFFF;
+            let widths = Widths {
+                a16: random.next().is_multiple_of(2),
+                x16: random.next().is_multiple_of(2),
+            };
+            let _ = rom.add_entry(addr, widths);
+        }
+        let origins = rom.origins();
+        let size = if mapping == Mapping::LoRom {
+            0x8000
+        } else {
+            0x1_0000
+        };
+        for ((source, origin), piece) in rom.sources().iter().zip(&origins).zip(data.chunks(size)) {
+            let mut asm = Assembler::new(Cpu::M65816, 0x0300);
+            asm.assemble("rom.s", source)
+                .unwrap_or_else(|_| panic!("{origin:06x}: {:#?}", asm.diags));
+            assert_eq!(
+                generate_binary(&asm.result.runs).unwrap(),
+                piece,
+                "{origin:06x}"
+            );
+        }
     }
 }
