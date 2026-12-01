@@ -10,6 +10,7 @@ use mos65xx_cli::{
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::{DisassembledLine, Disassembler, Error, Findings, address};
+use mos65xx_disasm::nes::Header;
 use mos65xx_disasm::rom::{MAX_ROM_BYTES, Mapping, Rom};
 
 /// An image cannot be larger than the address space.
@@ -18,6 +19,9 @@ const MAX_IMAGE_BYTES: usize = 0x1_0000;
 const MAX_SYMBOL_FILE_BYTES: usize = 16 << 20;
 /// The copier header some ROM dumps start with.
 const COPIER_HEADER_BYTES: usize = 512;
+/// An iNES file: header, trainer, the largest PRG a ROM may have, and room
+/// for the CHR after it, which is not read.
+const MAX_NES_FILE_BYTES: usize = 16 << 20;
 /// Warnings beyond this many are counted, not listed.
 const MAX_WARNINGS: usize = 100;
 /// Tables found beyond this many are counted, not listed.
@@ -44,11 +48,11 @@ struct Args {
     #[arg(short, long)]
     cpu: Option<String>,
 
-    /// Read the input as a whole 65816 cartridge ROM placed by this
-    /// mapping (lorom, hirom, or auto to read it from the ROM's internal
-    /// header), traced across its banks. A 512-byte copier header is
-    /// skipped. --source writes one file per bank into the directory -o
-    /// names
+    /// Read the input as a whole cartridge ROM placed by this mapping,
+    /// traced across its banks: lorom or hirom (65816; a 512-byte copier
+    /// header is skipped), nes (an iNES or NES 2.0 file; its PRG), or auto
+    /// to tell from the file. --source writes one file per bank into the
+    /// directory -o names
     #[arg(long, value_name = "MAPPING")]
     map: Option<String>,
 
@@ -213,28 +217,34 @@ fn display(path: &Path) -> String {
     }
 }
 
+/// The `--map` given: a cartridge, or `auto` to tell from the file.
+#[derive(Clone, Copy)]
+enum Map {
+    Snes(Mapping),
+    Nes,
+    Auto,
+}
+
 fn run(args: Args) -> Result<(), String> {
-    // Some(None): the header of the ROM tells.
     let mapping = match args.map.as_deref().map(str::to_ascii_lowercase).as_deref() {
         None => None,
-        Some("lorom") => Some(Some(Mapping::LoRom)),
-        Some("hirom") => Some(Some(Mapping::HiRom)),
-        Some("auto") => Some(None),
+        Some("lorom") => Some(Map::Snes(Mapping::LoRom)),
+        Some("hirom") => Some(Map::Snes(Mapping::HiRom)),
+        Some("nes") => Some(Map::Nes),
+        Some("auto") => Some(Map::Auto),
         Some(other) => {
             return Err(format!(
-                "unknown mapping '{other}' (known: lorom, hirom, auto)"
+                "unknown mapping '{other}' (known: lorom, hirom, nes, auto)"
             ));
         }
     };
-    let default_cpu = if mapping.is_some() { "65816" } else { "6502" };
-    let cpu_name = args.cpu.as_deref().unwrap_or(default_cpu);
-    let cpu = Cpu::parse(cpu_name)
-        .ok_or_else(|| format!("unknown CPU '{cpu_name}' (known: 6502, 65c02, 6502x, 65816)"))?;
-    if mapping.is_some() && cpu != Cpu::M65816 {
-        return Err(format!(
-            "--map: a cartridge ROM is for the 65816, not the {cpu}"
-        ));
-    }
+    let cpu =
+        match args.cpu.as_deref() {
+            None => None,
+            Some(name) => Some(Cpu::parse(name).ok_or_else(|| {
+                format!("unknown CPU '{name}' (known: 6502, 65c02, 6502x, 65816)")
+            })?),
+        };
     let start_addr = parse_address(&args.address).map_err(|e| format!("--address: {e}"))?;
     // Checked before any input is read: the output must not replace a file
     // this run reads, stdin included when a file was redirected into it.
@@ -264,22 +274,61 @@ fn run(args: Args) -> Result<(), String> {
 
     let input = display(&args.input);
     let limit = match mapping {
-        Some(_) => MAX_ROM_BYTES + COPIER_HEADER_BYTES,
+        Some(Map::Snes(_)) => MAX_ROM_BYTES + COPIER_HEADER_BYTES,
+        Some(Map::Nes | Map::Auto) => MAX_NES_FILE_BYTES,
         None => MAX_IMAGE_BYTES,
     };
     let mut data = read_bounded(&args.input, limit).map_err(|e| format!("{input}: {e}"))?;
     if data.is_empty() {
         return Err(format!("empty input: {input}"));
     }
+    let mapping = match mapping {
+        Some(Map::Auto) if data.starts_with(b"NES\x1A") => {
+            report(format_args!("note: --map auto: nes"));
+            Some(Map::Nes)
+        }
+        mapping => mapping,
+    };
+    let cpu = match (mapping, cpu) {
+        (None, cpu) => cpu.unwrap_or(Cpu::M6502),
+        (Some(Map::Nes), Some(Cpu::M65816)) => {
+            return Err("--map nes: the NES runs a 6502, not the 65816".to_string());
+        }
+        (Some(Map::Nes), cpu) => cpu.unwrap_or(Cpu::M6502),
+        (Some(_), None | Some(Cpu::M65816)) => Cpu::M65816,
+        (Some(_), Some(cpu)) => {
+            return Err(format!(
+                "--map: a LoROM or HiROM is for the 65816, not the {cpu}"
+            ));
+        }
+    };
     let mut subject = match mapping {
+        Some(Map::Nes) => {
+            let header = Header::parse(&data).map_err(|e| format!("{input}: {e}"))?;
+            let board = header.board().map_err(|e| format!("{input}: {e}"))?;
+            report(format_args!(
+                "note: iNES mapper {}, {}K PRG{}",
+                header.mapper,
+                header.prg.len() >> 10,
+                if header.archaic {
+                    "; bytes 7-15 of the header are not iNES fields, so byte 6 alone gives \
+                     the mapper"
+                } else {
+                    ""
+                }
+            ));
+            Subject::Rom(
+                Rom::nes(&data[header.prg], board, cpu).map_err(|e| format!("{input}: {e}"))?,
+            )
+        }
         Some(mapping) => {
             // A ROM is a multiple of 1K; a copier puts 512 bytes before it.
             if data.len() % 1024 == COPIER_HEADER_BYTES {
                 data.drain(..COPIER_HEADER_BYTES);
             }
             let mapping = match mapping {
-                Some(mapping) => mapping,
-                None => {
+                Map::Snes(mapping) => mapping,
+                _ => {
                     let mapping = Mapping::detect(&data).ok_or_else(|| {
                         format!(
                             "{input}: --map auto: the internal header does not tell LoROM from \

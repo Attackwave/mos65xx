@@ -35,3 +35,10 @@ path = "fuzz_targets/roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nes"
+path = "fuzz_targets/nes.rs"
+test = false
+doc = false
+bench = false
