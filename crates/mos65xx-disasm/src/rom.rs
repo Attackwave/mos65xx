@@ -312,13 +312,14 @@ impl Rom {
     /// that writes an unknown one reaches only the fixed banks from there
     /// (or keeps its bank, on a board without any). A call goes on in
     /// the bank its routine selects, if a few instructions from its start
-    /// tell. Constants loaded into the registers are followed for this.
+    /// tell. Constants loaded into the registers, and the last one stored
+    /// to RAM, are followed for this. MMC3 has two switched windows, and
+    /// a path knows the bank of each.
     ///
     /// The path that reaches an instruction first decides its bank, as it
     /// decides everything else; a routine in a fixed bank that calls into
-    /// the switched one does so in the bank of its first caller. MMC3
-    /// gives code two switched windows, a path knows one: the last one
-    /// set. No effect on an SNES ROM.
+    /// the switched one does so in the bank of its first caller. No effect
+    /// on an SNES ROM.
     pub fn switch_banks(&mut self, switch: Switch) {
         if let Map::Nes(windows) = &self.map {
             let fixed = windows.iter().any(|w| w.fixed);
@@ -778,6 +779,28 @@ mod tests {
         assert!(code(&r).is_empty());
         r.switch_banks(Switch::of_mapper(2).unwrap());
         let reached = [(0x01_8000, "rts"), (0x02_8000, "nop"), (0x02_8001, "rts")];
+        assert_eq!(code(&r), reached.map(|(a, t)| (a, t.to_string())));
+        assert!(r.warnings().is_empty());
+
+        // MMC3 of four 8K banks, bank 1 written for $A000. Reset sets
+        // bank 0 at $8000, then bank 1 at $A000 with a number that goes
+        // through RAM; each window keeps its own bank.
+        let mut prg = vec![0u8; 0x8000];
+        #[rustfmt::skip]
+        let reset = [
+            0xA9, 0x06, 0x8D, 0x00, 0x80, 0xA9, 0x00, 0x8D, 0x01, 0x80, // R6 = 0
+            0xA9, 0x07, 0x8D, 0x00, 0x80, 0xA9, 0x01, 0x85, 0x10,       // lda #1; sta $10
+            0xA9, 0xFF, 0xA5, 0x10, 0x8D, 0x01, 0x80,                   // lda $10: R7 = 1
+            0x20, 0x00, 0x80, 0x4C, 0x00, 0xA0,                         // jsr $8000; jmp $a000
+        ];
+        prg[0x6000..0x6000 + reset.len()].copy_from_slice(&reset);
+        prg[0] = 0x60; // bank 0: rts
+        prg[0x2000..0x2003].copy_from_slice(&[0x4C, 0x00, 0xA0]); // bank 1: jmp $a000
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0xE0]);
+        let mut r = Rom::nes(&prg, Board::Last8, Cpu::M6502).unwrap();
+        r.switch_banks(Switch::of_mapper(4).unwrap());
+        r.trace_vectors();
+        let reached = [(0x00_8000, "rts"), (0x01_A000, "jmp $a000")];
         assert_eq!(code(&r), reached.map(|(a, t)| (a, t.to_string())));
         assert!(r.warnings().is_empty());
     }
