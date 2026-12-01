@@ -1268,9 +1268,10 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     }
 
     /// The targets of the table at `start` with pointers of `size` bytes:
-    /// up to the first pointer that lies in code, in data or outside the
-    /// bank, or that leads somewhere code cannot start. A two-byte
-    /// pointer is an address in the bank of the table.
+    /// up to the first pointer that lies in code, in data, outside the
+    /// bank or where an earlier one leads, or that leads somewhere code
+    /// cannot start. A two-byte pointer is an address in the bank of the
+    /// table.
     fn table_targets(&self, start: u32, size: u32, widths: Widths) -> Vec<u32> {
         let mut targets = Vec::new();
         while targets.len() < MAX_TABLE {
@@ -1292,7 +1293,11 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             } else {
                 start & !0xFFFF | value
             };
-            if (start..at + size).contains(&target) || !self.may_start_code(target, widths) {
+            // A table ends where code it leads to starts.
+            if (start..at + size).contains(&target)
+                || targets.iter().any(|t| (at..at + size).contains(t))
+                || !self.may_start_code(target, widths)
+            {
                 break;
             }
             targets.push(target);
@@ -1904,6 +1909,18 @@ L0809:
             from: 0x8000,
         };
         assert_eq!(d.findings().tables, [table]);
+
+        // The first word leads right behind the table, to ASL A; BRA; RTS.
+        // The bytes there would make a third word that leads to the RTS,
+        // but they are code the table leads to, so the table ends before.
+        let data = [
+            0x7C, 0x03, 0x80, 0x07, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x00, 0x60,
+        ];
+        let mut d = traced(&data, 0x8000, Cpu::M65C02, &entry);
+        d.find_tables();
+        assert_eq!(d.findings().tables, [table]);
+        assert_eq!(texts(&d)[2], "asl a");
+        assert!(d.warnings().is_empty());
 
         // JSR to a dispatcher that pulls its return address and jumps
         // through the pointer after it; the words behind the call lead
