@@ -84,7 +84,8 @@ pub enum Switch {
     Serial,
     /// MMC3: a write to an even address in `$8000`–`$9FFF` selects a
     /// register, one to an odd address sets it; registers 6 and 7 hold
-    /// the banks at `$8000` and `$A000`.
+    /// the banks at `$8000` and `$A000` in PRG mode 0. A selection with
+    /// bit 6 set, PRG mode 1, leaves the register unknown.
     Select,
 }
 
@@ -122,6 +123,16 @@ impl Latch {
             prg: self.prg,
         };
         cut
+    }
+
+    /// A board of which nothing is known, past a write that may have
+    /// gone to any of its registers.
+    pub fn lost() -> Self {
+        Latch {
+            count: None,
+            bits: None,
+            prg: [None; 2],
+        }
     }
 
     /// Forget the MMC3 banks, past a call that may switch them.
@@ -206,8 +217,10 @@ impl Switch {
                 (addr >= 0xE000).then_some(bits.map(|b| b & 0x0F))
             }
             Switch::Select if !(0x8000..0xA000).contains(&addr) => None,
+            // Bit 6 selects PRG mode 1, which swaps $8000 and $C000; it
+            // is not followed, so the register counts as unknown.
             Switch::Select if addr & 1 == 0 => {
-                latch.bits = value.filter(|_| !rmw);
+                latch.bits = value.filter(|v| !rmw && v & 0x40 == 0);
                 None
             }
             // An unknown register may be one of the PRG banks.
@@ -463,7 +476,7 @@ mod tests {
             write(
                 mmc3,
                 &mut latch,
-                &[(0x8001, Some(9)), (0x8000, Some(0x46)), (0x8001, Some(9))]
+                &[(0x8001, Some(9)), (0x8000, Some(0x06)), (0x8001, Some(9))]
             ),
             [Some(None), None, Some(Some(9))]
         );
@@ -483,6 +496,12 @@ mod tests {
         assert!(!latch.branch());
         assert_eq!(banks(&latch), [Some(9), Some(4), None]);
         assert_eq!(write(mmc3, &mut latch, &[(0x8001, Some(1))]), [Some(None)]);
+        assert_eq!(banks(&latch), [None; 3]);
+        // PRG mode 1 is not followed: register 6 then selects nothing known.
+        assert_eq!(
+            write(mmc3, &mut latch, &[(0x8000, Some(0x46)), (0x8001, Some(2))]),
+            [None, Some(None)]
+        );
         assert_eq!(banks(&latch), [None; 3]);
         assert_eq!(Switch::of_mapper(0), None);
     }

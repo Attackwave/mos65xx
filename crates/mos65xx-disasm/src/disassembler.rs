@@ -801,31 +801,63 @@ impl Banking {
         if matches!(d.mode, Mode::Relative | Mode::BitBranch) && d.mnemonic != "bra" {
             return latch.branch().then_some(None);
         }
-        let (addr, value, rmw) = values.written(d)?;
-        self.switch.write(latch, addr, value, rmw)
+        let (addr, value, rmw, sure) = values.written(d)?;
+        if sure {
+            return self.switch.write(latch, addr, value, rmw);
+        }
+        // With an unknown index the write may hit any of 256 addresses.
+        // Those that do nothing aside, unless all do the same, the bank is
+        // unknown, and so is everything the board holds.
+        let before = *latch;
+        let mut effects = (0..=255)
+            .map(|i| {
+                let mut after = before;
+                let selected = self
+                    .switch
+                    .write(&mut after, addr.wrapping_add(i), value, rmw);
+                (selected, after)
+            })
+            .filter(|&effect| effect != (None, before));
+        let first = effects.next()?;
+        if effects.all(|effect| effect == first) {
+            *latch = first.1;
+            first.0
+        } else {
+            *latch = Latch::lost();
+            Some(None)
+        }
     }
 
-    /// `addr` in the bank `selected`, with the board in `latch`. MMC3 has
-    /// two switched windows: an address in one of them goes to the bank
-    /// known there, and keeps its bank if that is unknown.
-    fn rebank(self, selected: Option<u8>, addr: u32, latch: &Latch) -> u32 {
-        let low = addr as u16;
-        let selected = match latch.bank_at(low) {
-            Some(own) if selected.is_some() => Some(own),
-            None if selected.is_some()
-                && self.switch == Switch::Select
-                && (0x8000..0xC000).contains(&low) =>
-            {
-                return addr;
-            }
-            _ => selected,
-        };
+    /// `addr` in the bank `selected`. MMC3 places a bank by the window it
+    /// is switched into instead, see [`Banking::aim`].
+    fn rebank(self, selected: Option<u8>, addr: u32) -> u32 {
+        if self.switch == Switch::Select {
+            return addr;
+        }
         let bank = match (selected, self.unknown) {
             (Some(n), _) => u32::from(n) % self.banks,
             (None, Some(unknown)) => unknown,
             (None, None) => return addr,
         };
         bank << 16 | addr & 0xFFFF
+    }
+
+    /// Where a jump from `from` to `target` goes, with the board in
+    /// `latch`. On MMC3 an address in a switched window is in the bank
+    /// known there, else in the bank of `from` if that runs in the same
+    /// window, else in none the path can follow.
+    fn aim(self, latch: &Latch, from: u32, target: u32) -> u32 {
+        let low = target as u16;
+        if self.switch != Switch::Select || !(0x8000..0xC000).contains(&low) {
+            return target;
+        }
+        let bank = match (latch.bank_at(low), self.unknown) {
+            (Some(bank), _) => u32::from(bank) % self.banks,
+            (None, _) if from as u16 & 0xE000 == low & 0xE000 => return target,
+            (None, Some(unknown)) => unknown,
+            (None, None) => return target,
+        };
+        bank << 16 | target & 0xFFFF
     }
 }
 
@@ -879,6 +911,10 @@ impl Values {
             "dec" if acc => next.a = step(self.a, -1),
             "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "rmb" | "smb"
                 if !acc => {}
+            // The carry is not followed; these change only one register.
+            "adc" | "sbc" | "pla" | "rol" | "ror" => next.a = None,
+            "plx" | "tsx" => next.x = None,
+            "ply" => next.y = None,
             "sta" | "stx" | "sty" | "stz" | "cmp" | "cpx" | "cpy" | "bit" | "nop" | "pha"
             | "php" | "phx" | "phy" | "txs" | "clc" | "sec" | "cli" | "sei" | "cld" | "sed"
             | "clv" | "jmp" | "bra" => {}
@@ -915,10 +951,10 @@ impl Values {
         next
     }
 
-    /// The address `d` writes to, if absolute, the value it writes, and
-    /// whether it reads and modifies. With an unknown index the address
-    /// is the base: the bank registers it may hit are the same.
-    fn written(self, d: &Decoded) -> Option<(u16, Option<u8>, bool)> {
+    /// The address `d` writes to, if absolute, the value it writes,
+    /// whether it reads and modifies, and whether the address is sure:
+    /// with an unknown index it is the base, the first of 256.
+    fn written(self, d: &Decoded) -> Option<(u16, Option<u8>, bool, bool)> {
         let index = match d.mode {
             Mode::Absolute => Some(0),
             Mode::AbsoluteX => self.x,
@@ -936,7 +972,7 @@ impl Values {
             _ => return None,
         };
         let addr = (operand(d) as u16).wrapping_add(u16::from(index.unwrap_or(0)));
-        Some((addr, value, rmw))
+        Some((addr, value, rmw, index.is_some()))
     }
 }
 
@@ -1298,14 +1334,10 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 next.values = state.values.after(&d);
                 let latch = &mut next.values.latch;
                 if let Some(selected) = banking.select(&d, state.values, latch) {
-                    resume = banking.rebank(selected, resume, latch);
-                    target = target.map(|t| banking.rebank(selected, t, latch));
-                } else if let Some(t) = target
-                    && let Some(own) = latch.bank_at(t as u16)
-                {
-                    // A jump into an MMC3 window goes to the bank there.
-                    target = Some(banking.rebank(Some(own), t, latch));
+                    resume = banking.rebank(selected, resume);
+                    target = target.map(|t| banking.rebank(selected, t));
                 }
+                target = target.map(|t| banking.aim(latch, d.addr, t));
             }
             if let Some(callee) = target.filter(|_| is_call(&d))
                 && let Some(sizes) = self.dispatches(callee, next.widths)
@@ -1336,13 +1368,15 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             let call = target.filter(|_| self.cpu == Cpu::M65816 && is_call(&d));
             if let Some(target) = target {
                 // A routine starts with no `PHP` of its own, and with the
-                // values of the call.
+                // values of the call. A branch target gets the values past
+                // the branch, which may close a loop.
                 let entered = match call {
                     Some(_) => State::new(next.widths),
-                    None => State {
+                    None if is_call(&d) => State {
                         values: state.values,
                         ..next.clone()
                     },
+                    None => next.clone(),
                 };
                 self.work.push((target, entered, true));
             }
@@ -1354,7 +1388,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                         Some((values, selected)) => {
                             next.values = values;
                             if let Some(selected) = selected {
-                                resume = banking.rebank(selected, resume, &next.values.latch);
+                                resume = banking.rebank(selected, resume);
                             }
                         }
                         None => next.values.latch.forget_banks(),
@@ -1587,7 +1621,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             };
             if let Some(bank) = switched {
                 selected = Some(bank);
-                addr = banking.rebank(bank, addr, &values.latch);
+                addr = banking.rebank(bank, addr);
             }
         }
         None

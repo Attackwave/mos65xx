@@ -354,6 +354,10 @@ impl Rom {
             Map::Snes(mapping) => mapping.place(addr)?,
             Map::Nes(windows) => {
                 let (index, low) = ((addr >> 16) as usize, addr & 0xFFFF);
+                // A bank byte past the last bank names no bank.
+                if index >= windows.len() {
+                    return None;
+                }
                 let covers = |w: &&Window| (w.start..w.end).contains(&low);
                 let index = match windows.get(index).filter(covers) {
                     Some(_) => index,
@@ -364,6 +368,19 @@ impl Rom {
             }
         };
         (off < self.pieces.get(index)?.data().len()).then_some((index, off))
+    }
+
+    /// `addr` as a path starts there, if a piece holds it: on the NES,
+    /// an address of a fixed bank without a bank byte gets the one of
+    /// that bank, so that its jumps into a switched window end instead
+    /// of assuming the first bank switched in. With a bank byte, code in
+    /// a fixed bank runs with that bank switched in.
+    fn pinned(&self, addr: u32) -> Option<u32> {
+        let (index, _) = self.locate(addr)?;
+        Some(match self.map {
+            Map::Nes(_) if addr >> 16 == 0 => self.base(index) | addr,
+            _ => addr,
+        })
     }
 
     fn read(&self, addr: u32) -> Option<u8> {
@@ -426,9 +443,9 @@ impl Rom {
     /// Trace from `addr`, which the mapping has to place in the ROM, with
     /// the register `widths` there.
     pub fn add_entry(&mut self, addr: u32, widths: Widths) -> Result<(), Error> {
-        if self.locate(addr).is_none() {
+        let Some(addr) = self.pinned(addr) else {
             return Err(Error::OutsideImage(addr));
-        }
+        };
         self.traced = true;
         self.entries.push((addr, widths));
         Ok(())
@@ -460,7 +477,7 @@ impl Rom {
                     .rev()
                     .fold(0, |value, byte| value << 8 | u32::from(*byte));
                 let target = if long { value } else { start & !0xFFFF | value };
-                if self.locate(target).is_some() {
+                if let Some(target) = self.pinned(target) {
                     self.entries.push((target, widths));
                     added += 1;
                 }
@@ -803,6 +820,77 @@ mod tests {
         let reached = [(0x00_8000, "rts"), (0x01_A000, "jmp $a000")];
         assert_eq!(code(&r), reached.map(|(a, t)| (a, t.to_string())));
         assert!(r.warnings().is_empty());
+    }
+
+    #[test]
+    fn tracing_ends_where_the_bank_is_unsure() {
+        // Code in the switched banks below `$03_0000` / `$06_0000`.
+        let switched = |r: &Rom, below: u32| -> Vec<u32> {
+            r.disassemble()
+                .into_iter()
+                .filter(|l| l.address < below && !l.text.starts_with('.'))
+                .map(|l| l.address)
+                .collect()
+        };
+        let uxrom = |code: &[u8], at: usize| {
+            let mut prg = vec![0u8; 0x1_0000];
+            prg[at..at + code.len()].copy_from_slice(code);
+            for bank in 0..3 {
+                prg[bank * 0x4000..bank * 0x4000 + 2].copy_from_slice(&[0xEA, 0x60]);
+            }
+            prg[0xFFFC..0xFFFE].copy_from_slice(&[0x00, 0xC0]);
+            let mut r = Rom::nes(&prg, Board::Last16, Cpu::M6502).unwrap();
+            r.switch_banks(Switch::of_mapper(2).unwrap());
+            r
+        };
+        // A branch target has the values past the branch: X counts up in
+        // the loop, so the bank stored at `sel` is unknown.
+        #[rustfmt::skip]
+        let looped = [
+            0xA2, 0x01, 0xE0, 0x02, 0xF0, 0x04, // ldx #1; loop: cpx #2; beq sel
+            0xE8, 0x4C, 0x02, 0xC0,             // inx; jmp loop
+            0x8E, 0x00, 0x80, 0x4C, 0x00, 0x80, // sel: stx $8000; jmp $8000
+        ];
+        let mut r = uxrom(&looped, 0xC000);
+        r.trace_vectors();
+        assert!(switched(&r, 0x03_0000).is_empty());
+        // A store through an unknown index reaches the bank register with
+        // some indexes and RAM with the others: the bank stored is known.
+        #[rustfmt::skip]
+        let indexed = [
+            0xA9, 0x01, 0x8D, 0x00, 0x80, 0xA6, 0x10, // lda #1; sta $8000; ldx $10
+            0xA9, 0x02, 0x9D, 0xFF, 0x7F,             // lda #2; sta $7fff,x
+            0x4C, 0x00, 0x80,                         // jmp $8000
+        ];
+        let mut r = uxrom(&indexed, 0xC000);
+        r.trace_vectors();
+        assert_eq!(switched(&r, 0x03_0000), [0x02_8000, 0x02_8001]);
+        // An entry without a bank byte into the fixed bank does not assume
+        // the first bank switched in.
+        let mut r = uxrom(&[0x4C, 0x00, 0x80], 0xC100);
+        r.add_entry(0xC100, Widths::default()).unwrap();
+        assert!(switched(&r, 0x03_0000).is_empty());
+        let mut r = uxrom(&[0x4C, 0x00, 0x80], 0xC100);
+        r.add_entry(0x01_C100, Widths::default()).unwrap();
+        assert_eq!(switched(&r, 0x03_0000), [0x01_8000, 0x01_8001]);
+        // A bank byte past the last bank names nothing.
+        assert!(r.add_entry(0x04_C100, Widths::default()).is_err());
+
+        // MMC3: after R6 alone, a jump into the $A000 window, whose bank
+        // is unknown, ends.
+        let mut prg = vec![0u8; 0x1_0000];
+        #[rustfmt::skip]
+        let reset = [
+            0xA9, 0x06, 0x8D, 0x00, 0x80, 0xA9, 0x01, 0x8D, 0x01, 0x80, // R6 = 1
+            0x4C, 0x00, 0xA0,                                           // jmp $a000
+        ];
+        prg[0xE000..0xE000 + reset.len()].copy_from_slice(&reset);
+        prg[0x2000..0x2004].copy_from_slice(&[0xEA, 0x4C, 0x00, 0xA0]);
+        prg[0xFFFC..0xFFFE].copy_from_slice(&[0x00, 0xE0]);
+        let mut r = Rom::nes(&prg, Board::Last8, Cpu::M6502).unwrap();
+        r.switch_banks(Switch::of_mapper(4).unwrap());
+        r.trace_vectors();
+        assert!(switched(&r, 0x06_0000).is_empty());
     }
 
     #[test]
