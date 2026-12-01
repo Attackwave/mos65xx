@@ -58,6 +58,7 @@ use mos65xx_core::opcodes::{Mode, Widths, auto_size, canonical_opcode};
 use mos65xx_core::tokens::is_symbol_name;
 
 use crate::decoder::{Decoded, decode, format_operand};
+use crate::nes::{Latch, Switch};
 
 /// The longest name a label may be given. A name is written out in every
 /// line that refers to it, and a bank has room for more than twenty
@@ -776,6 +777,123 @@ pub(crate) struct Hints {
     /// Routines whose calls are followed by a table, with long pointers
     /// when true.
     pub dispatchers: Vec<(u32, bool)>,
+    /// How the program switches the banks the bank byte of an address
+    /// numbers.
+    pub banking: Option<Banking>,
+}
+
+/// How writes switch banks, for paths that follow them: the bank byte of
+/// the path changes to the bank selected.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Banking {
+    pub switch: Switch,
+    /// How many there are; a selected bank wraps around.
+    pub banks: u32,
+    /// The bank byte for a bank that cannot be told, one that reaches
+    /// only fixed banks; None to keep the bank byte.
+    pub unknown: Option<u32>,
+}
+
+impl Banking {
+    /// The bank `d` selects, if it writes to a bank register, with the
+    /// `values` before it and the board in `latch`.
+    fn select(self, d: &Decoded, values: Values, latch: &mut Latch) -> Option<Option<u8>> {
+        if matches!(d.mode, Mode::Relative | Mode::BitBranch) && d.mnemonic != "bra" {
+            return latch.branch().then_some(None);
+        }
+        let (addr, value, rmw) = values.written(d)?;
+        self.switch.write(latch, addr, value, rmw)
+    }
+
+    /// `addr` in the bank `selected`.
+    fn rebank(self, selected: Option<u8>, addr: u32) -> u32 {
+        let bank = match (selected, self.unknown) {
+            (Some(n), _) => u32::from(n) % self.banks,
+            (None, Some(unknown)) => unknown,
+            (None, None) => return addr,
+        };
+        bank << 16 | addr & 0xFFFF
+    }
+}
+
+/// What a path knows of the 8-bit registers: constants loaded and moved
+/// around, and what the board remembers between writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Values {
+    a: Option<u8>,
+    x: Option<u8>,
+    y: Option<u8>,
+    latch: Latch,
+}
+
+impl Values {
+    /// The values after `d`. An instruction not known to keep a
+    /// register, a call among them, makes all unknown.
+    fn after(self, d: &Decoded) -> Self {
+        let imm = (d.mode == Mode::Immediate).then(|| d.bytes[1]);
+        let acc = d.mode == Mode::Accumulator;
+        let step = |v: Option<u8>, by: i8| v.map(|v| v.wrapping_add_signed(by));
+        let with = |f: fn(u8, u8) -> u8| self.a.zip(imm).map(|(a, b)| f(a, b));
+        let mut next = self;
+        match d.mnemonic {
+            "lda" => next.a = imm,
+            "ldx" => next.x = imm,
+            "ldy" => next.y = imm,
+            "tax" => next.x = self.a,
+            "tay" => next.y = self.a,
+            "txa" => next.a = self.x,
+            "tya" => next.a = self.y,
+            "inx" => next.x = step(self.x, 1),
+            "dex" => next.x = step(self.x, -1),
+            "iny" => next.y = step(self.y, 1),
+            "dey" => next.y = step(self.y, -1),
+            "and" => next.a = with(|a, b| a & b),
+            "ora" => next.a = with(|a, b| a | b),
+            "eor" => next.a = with(|a, b| a ^ b),
+            "lsr" if acc => next.a = self.a.map(|a| a >> 1),
+            "asl" if acc => next.a = self.a.map(|a| a << 1),
+            "inc" if acc => next.a = step(self.a, 1),
+            "dec" if acc => next.a = step(self.a, -1),
+            "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "rmb" | "smb"
+                if !acc => {}
+            "sta" | "stx" | "sty" | "stz" | "cmp" | "cpx" | "cpy" | "bit" | "nop" | "pha"
+            | "php" | "phx" | "phy" | "txs" | "clc" | "sec" | "cli" | "sei" | "cld" | "sed"
+            | "clv" | "jmp" | "bra" => {}
+            // A conditional branch among them: it may close a loop, whose
+            // later rounds go on with other values than the first.
+            _ => {
+                next = Values {
+                    latch: self.latch,
+                    ..Values::default()
+                }
+            }
+        }
+        next
+    }
+
+    /// The address `d` writes to, if absolute, the value it writes, and
+    /// whether it reads and modifies. With an unknown index the address
+    /// is the base: the bank registers it may hit are the same.
+    fn written(self, d: &Decoded) -> Option<(u16, Option<u8>, bool)> {
+        let index = match d.mode {
+            Mode::Absolute => Some(0),
+            Mode::AbsoluteX => self.x,
+            Mode::AbsoluteY => self.y,
+            _ => return None,
+        };
+        let (value, rmw) = match d.mnemonic {
+            "sta" => (self.a, false),
+            "stx" => (self.x, false),
+            "sty" => (self.y, false),
+            "stz" => (Some(0), false),
+            "sax" => (self.a.zip(self.x).map(|(a, x)| a & x), false),
+            "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "slo" | "rla"
+            | "sre" | "rra" | "dcp" | "isc" => (None, true),
+            _ => return None,
+        };
+        let addr = (operand(d) as u16).wrapping_add(u16::from(index.unwrap_or(0)));
+        Some((addr, value, rmw))
+    }
 }
 
 /// The register widths after `d`, which started with `widths`.
@@ -833,6 +951,8 @@ struct State {
     /// A `PLP` pulled what the path did not push, so the widths are a
     /// guess from there on.
     lost: bool,
+    /// Followed only where banks are switched, see [`Banking`].
+    values: Values,
 }
 
 /// The most `PHP` a path keeps track of; an older one is forgotten.
@@ -844,6 +964,7 @@ impl State {
             widths,
             pushed: Vec::new(),
             lost: false,
+            values: Values::default(),
         }
     }
 
@@ -987,6 +1108,7 @@ struct Tracer<'a, R> {
     peeked: HashMap<(usize, usize), Option<Option<bool>>>,
     /// The bytes marked as data, and the tables found, per segment.
     marked: Vec<Vec<bool>>,
+    banking: Option<Banking>,
 }
 
 /// Follow the control flow from `entries` through `segments`, which
@@ -1021,6 +1143,7 @@ pub(crate) fn trace(
         segments,
         resolve,
         tables: hints.tables,
+        banking: hints.banking,
         dispatch,
         peeked: HashMap::new(),
         marked: segments.iter().map(|s| s.marked.clone()).collect(),
@@ -1112,8 +1235,17 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             }
             layout.starts[off] = Some(widths);
             code[off..end].fill(true);
-            let next = state.after(&d);
-            let (target, falls_through) = flow(&d);
+            let mut next = state.after(&d);
+            let (mut target, falls_through) = flow(&d);
+            // Where the path goes on, in the bank a write switched to.
+            let mut resume = following(&d);
+            if let Some(banking) = self.banking {
+                next.values = state.values.after(&d);
+                if let Some(selected) = banking.select(&d, state.values, &mut next.values.latch) {
+                    resume = banking.rebank(selected, resume);
+                    target = target.map(|t| banking.rebank(selected, t));
+                }
+            }
             if let Some(callee) = target.filter(|_| is_call(&d))
                 && let Some(sizes) = self.dispatches(callee, next.widths)
             {
@@ -1129,24 +1261,36 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             // Only the 65816 can change widths in a routine.
             let call = target.filter(|_| self.cpu == Cpu::M65816 && is_call(&d));
             if let Some(target) = target {
-                // A routine starts with no `PHP` of its own.
+                // A routine starts with no `PHP` of its own, and with the
+                // values of the call.
                 let entered = match call {
                     Some(_) => State::new(next.widths),
-                    None => next.clone(),
+                    None => State {
+                        values: state.values,
+                        ..next.clone()
+                    },
                 };
                 self.work.push((target, entered, true));
             }
             if falls_through {
-                let following = following(&d);
+                if let Some(callee) = target.filter(|_| call.is_none() && is_call(&d))
+                    && let Some(banking) = self.banking
+                    && let Some((values, selected)) = self.through(callee, state.values)
+                {
+                    next.values = values;
+                    if let Some(selected) = selected {
+                        resume = banking.rebank(selected, resume);
+                    }
+                }
                 match call {
                     Some(target) => self.pending.push(Call {
                         segment: s,
                         at,
                         target,
-                        next: following,
+                        next: resume,
                         state: next,
                     }),
-                    None => self.work.push((following, next, false)),
+                    None => self.work.push((resume, next, false)),
                 }
             }
         }
@@ -1268,9 +1412,10 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     }
 
     /// The targets of the table at `start` with pointers of `size` bytes:
-    /// up to the first pointer that lies in code, in data or outside the
-    /// bank, or that leads somewhere code cannot start. A two-byte
-    /// pointer is an address in the bank of the table.
+    /// up to the first pointer that lies in code, in data, outside the
+    /// bank or where an earlier one leads, or that leads somewhere code
+    /// cannot start. A two-byte pointer is an address in the bank of the
+    /// table.
     fn table_targets(&self, start: u32, size: u32, widths: Widths) -> Vec<u32> {
         let mut targets = Vec::new();
         while targets.len() < MAX_TABLE {
@@ -1292,7 +1437,11 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             } else {
                 start & !0xFFFF | value
             };
-            if (start..at + size).contains(&target) || !self.may_start_code(target, widths) {
+            // A table ends where code it leads to starts.
+            if (start..at + size).contains(&target)
+                || targets.iter().any(|t| (at..at + size).contains(t))
+                || !self.may_start_code(target, widths)
+            {
                 break;
             }
             targets.push(target);
@@ -1312,6 +1461,44 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
         }
         decode(self.segments[s].data, off, target, self.cpu, widths)
             .is_some_and(|d| !matches!(d.mnemonic, "brk" | "cop" | "wdm" | "stp" | "jam"))
+    }
+
+    /// The values the routine at `addr` returns with, entered with
+    /// `values`, and the last bank it selects, if any: along its first
+    /// instructions, without a call, branches assumed not taken. None if
+    /// no return is found that way.
+    fn through(&self, mut addr: u32, mut values: Values) -> Option<(Values, Option<Option<u8>>)> {
+        let banking = self.banking?;
+        let mut selected = None;
+        for _ in 0..MAX_PEEK {
+            let (s, off) = (self.resolve)(addr)?;
+            let d = decode(
+                self.segments[s].data,
+                off,
+                addr,
+                self.cpu,
+                Widths::default(),
+            )?;
+            if d.mnemonic == "rts" {
+                return Some((values, selected));
+            }
+            let (to, falls_through) = flow(&d);
+            if is_call(&d) || (to.is_none() && !falls_through) {
+                return None;
+            }
+            let mut next = values.after(&d);
+            let switched = banking.select(&d, values, &mut next.latch);
+            values = next;
+            addr = match (to, falls_through) {
+                (Some(to), false) => to,
+                _ => following(&d),
+            };
+            if let Some(bank) = switched {
+                selected = Some(bank);
+                addr = banking.rebank(bank, addr);
+            }
+        }
+        None
     }
 
     /// Take the latest pending call, or the call its routine waits on,
@@ -1904,6 +2091,18 @@ L0809:
             from: 0x8000,
         };
         assert_eq!(d.findings().tables, [table]);
+
+        // The first word leads right behind the table, to ASL A; BRA; RTS.
+        // The bytes there would make a third word that leads to the RTS,
+        // but they are code the table leads to, so the table ends before.
+        let data = [
+            0x7C, 0x03, 0x80, 0x07, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x00, 0x60,
+        ];
+        let mut d = traced(&data, 0x8000, Cpu::M65C02, &entry);
+        d.find_tables();
+        assert_eq!(d.findings().tables, [table]);
+        assert_eq!(texts(&d)[2], "asl a");
+        assert!(d.warnings().is_empty());
 
         // JSR to a dispatcher that pulls its return address and jumps
         // through the pointer after it; the words behind the call lead

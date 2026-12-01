@@ -10,7 +10,7 @@ use mos65xx_cli::{
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 use mos65xx_disasm::disassembler::{DisassembledLine, Disassembler, Error, Findings, address};
-use mos65xx_disasm::nes::Header;
+use mos65xx_disasm::nes::{Header, Switch};
 use mos65xx_disasm::rom::{MAX_ROM_BYTES, Mapping, Rom};
 
 /// An image cannot be larger than the address space.
@@ -317,9 +317,12 @@ fn run(args: Args) -> Result<(), String> {
                     ""
                 }
             ));
-            Subject::Rom(
-                Rom::nes(&data[header.prg], board, cpu).map_err(|e| format!("{input}: {e}"))?,
-            )
+            let mut rom =
+                Rom::nes(&data[header.prg], board, cpu).map_err(|e| format!("{input}: {e}"))?;
+            if let Some(switch) = Switch::of_mapper(header.mapper) {
+                rom.switch_banks(switch);
+            }
+            Subject::Rom(rom)
         }
         Some(mapping) => {
             // A ROM is a multiple of 1K; a copier puts 512 bytes before it.
