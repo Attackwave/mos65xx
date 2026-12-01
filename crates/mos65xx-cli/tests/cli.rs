@@ -227,6 +227,32 @@ fn the_disassembler_writes_to_a_file() {
     assert_eq!(s.read("prog.lst"), listing.as_bytes());
     let out = s.run(DISASM, &["prog.bin", "-o", "missing/prog.lst"]);
     fails_with(&out, "cannot write 'missing/prog.lst'");
+
+    // A replaced file keeps its permissions; a symbolic link keeps
+    // pointing at its file, which is the one replaced; a file with a
+    // second name is written in place, so both names see the output.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |name: &str| fs::metadata(s.0.join(name)).unwrap().permissions().mode() & 0o777;
+        s.file("private.lst", "old");
+        fs::set_permissions(s.0.join("private.lst"), fs::Permissions::from_mode(0o600)).unwrap();
+        ok(&s.run(DISASM, &["-a", "$c000", "prog.bin", "-o", "private.lst"]));
+        assert_eq!(
+            (s.read("private.lst"), mode("private.lst")),
+            (listing.into(), 0o600)
+        );
+        s.file("real.lst", "old");
+        symlink("real.lst", s.0.join("link.lst")).unwrap();
+        ok(&s.run(DISASM, &["-a", "$c000", "prog.bin", "-o", "link.lst"]));
+        let link = fs::symlink_metadata(s.0.join("link.lst")).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(s.read("real.lst"), listing.as_bytes());
+        s.file("one.lst", "old");
+        fs::hard_link(s.0.join("one.lst"), s.0.join("two.lst")).unwrap();
+        ok(&s.run(DISASM, &["-a", "$c000", "prog.bin", "-o", "one.lst"]));
+        assert_eq!(s.read("two.lst"), listing.as_bytes());
+    }
 }
 
 #[test]
