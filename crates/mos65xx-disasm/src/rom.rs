@@ -1,4 +1,4 @@
-//! A cartridge ROM of the 65816, traced across its banks.
+//! A cartridge ROM of the 65816 or the NES, traced across its banks.
 //!
 //! A [`Mapping`] cuts the ROM into the pieces the cartridge places in the
 //! address space: 32K at `$8000` of each bank (LoROM) or 64K banks from
@@ -11,6 +11,10 @@
 //! Addresses given to a [`Rom`] for labels and data are those the pieces
 //! are disassembled at ([`Rom::origins`]); entries and tables may use any
 //! address the mapping places the ROM at.
+//!
+//! The PRG of an NES cartridge ([`Rom::nes`]) is cut into the banks its
+//! [`Board`] switches. The 6502 sees 64K only, so the bank byte of an
+//! address names the piece instead; see [`Rom::nes`].
 
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
@@ -18,6 +22,7 @@ use mos65xx_core::opcodes::Widths;
 use crate::disassembler::{
     DisassembledLine, Disassembler, Error, Findings, Hints, Segment, Warning, trace, vector_targets,
 };
+use crate::nes::Board;
 
 /// The largest ROM: what both mappings place without extension chips.
 pub const MAX_ROM_BYTES: usize = 4 << 20;
@@ -158,9 +163,48 @@ fn checksum_of(rom: &[u8]) -> Option<u16> {
     Some(sum(&rom[..whole]).wrapping_add(sum(&rom[whole..]).wrapping_mul(times)))
 }
 
+/// Whether an 8K bank that can be switched in at `$8000` or `$A000` is
+/// written for `$A000`: more of its `JSR` and `JMP` go there than to
+/// `$8000`–`$9FFF`.
+// Simplification: counts byte patterns, code or not; a bank with as many
+// of each, or none, is taken for `$8000`.
+fn upper_half(bank: &[u8]) -> bool {
+    let (mut low, mut high) = (0, 0);
+    for w in bank.windows(3).filter(|w| matches!(w[0], 0x20 | 0x4C)) {
+        match w[2] {
+            0x80..=0x9F => low += 1,
+            0xA0..=0xBF => high += 1,
+            _ => {}
+        }
+    }
+    high > low
+}
+
+/// Where the PRG bank of an NES ROM is seen in `$8000`–`$FFFF`.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    /// The first address it covers and the one after its last; a bank
+    /// smaller than that is mirrored across it.
+    start: u32,
+    end: u32,
+    /// Whether it stays there; otherwise it is one of several banks that
+    /// can be switched in.
+    fixed: bool,
+}
+
+/// How the pieces of a ROM are placed.
+enum Map {
+    Snes(Mapping),
+    /// One window per piece. Addresses carry the index of a piece in
+    /// their bank byte: code of piece 3 runs at `$03xxxx`, so it reaches
+    /// its own bank and the fixed ones, but not another switched one.
+    Nes(Vec<Window>),
+}
+
 /// A ROM cut into its pieces, disassembled together.
 pub struct Rom {
-    mapping: Mapping,
+    map: Map,
+    cpu: Cpu,
     pieces: Vec<Disassembler>,
     entries: Vec<(u32, Widths)>,
     traced: bool,
@@ -180,7 +224,8 @@ impl Rom {
             .map(|(i, piece)| Disassembler::new(piece.to_vec(), mapping.origin(i), Cpu::M65816))
             .collect::<Result<_, _>>()?;
         Ok(Rom {
-            mapping,
+            map: Map::Snes(mapping),
+            cpu: Cpu::M65816,
             pieces,
             entries: Vec::new(),
             traced: false,
@@ -188,14 +233,110 @@ impl Rom {
         })
     }
 
-    /// The address each piece is disassembled at, in the order of the ROM.
+    /// The PRG `prg` of an NES cartridge with `board`, decoded at the
+    /// level `cpu`, one piece per bank. Each piece is disassembled at the
+    /// address the board shows it at, and addressed with its index as the
+    /// bank byte: the second bank of a UxROM at `$018000`, its fixed bank
+    /// at `$07C000`. An address without a bank byte is one of the first
+    /// piece or of a fixed one.
+    ///
+    /// Tracing does not follow bank switches: a path from a fixed bank
+    /// into the switched window ends there.
+    pub fn nes(prg: &[u8], board: Board, cpu: Cpu) -> Result<Self, Error> {
+        if prg.is_empty() || prg.len() > MAX_ROM_BYTES {
+            return Err(Error::RomSize(prg.len()));
+        }
+        let window = |start, end, fixed| Window { start, end, fixed };
+        // With 32K at most there is nothing to switch: the one bank that
+        // could be switched in sits at $8000 (some MMC1 games reset there).
+        let board = match board {
+            Board::Whole32 | Board::Last16 if prg.len() <= 0x8000 => Board::Fixed,
+            board => board,
+        };
+        let len = prg.len();
+        // The bank byte numbers the banks, so there are 256 at most.
+        let fits = match board {
+            Board::Fixed => matches!(len, 0x2000 | 0x4000 | 0x8000),
+            Board::Last16 => len.is_multiple_of(0x4000) && len <= 0x100 * 0x4000,
+            Board::Last8 => len.is_multiple_of(0x2000) && (0x4000..=0x100 * 0x2000).contains(&len),
+            Board::Whole32 => len.is_multiple_of(0x8000) && len <= 0x100 * 0x8000,
+        };
+        if !fits {
+            return Err(Error::BadHeader(
+                "the PRG size does not fit the banks of the board, or makes more than 256",
+            ));
+        }
+        let (size, windows): (usize, Vec<Window>) = match board {
+            Board::Fixed => (len, vec![window(0x8000, 0x1_0000, true)]),
+            Board::Last16 => {
+                let mut w = vec![window(0x8000, 0xC000, false); prg.len() / 0x4000 - 1];
+                w.push(window(0xC000, 0x1_0000, true));
+                (0x4000, w)
+            }
+            Board::Last8 => {
+                let mut w: Vec<Window> = prg
+                    .chunks(0x2000)
+                    .take(prg.len() / 0x2000 - 2)
+                    .map(|bank| {
+                        let start = if upper_half(bank) { 0xA000 } else { 0x8000 };
+                        window(start, start + 0x2000, false)
+                    })
+                    .collect();
+                w.push(window(0xC000, 0xE000, true));
+                w.push(window(0xE000, 0x1_0000, true));
+                (0x2000, w)
+            }
+            Board::Whole32 => (0x8000, vec![window(0x8000, 0x1_0000, false); len / 0x8000]),
+        };
+        // Each piece ends where its window does; a smaller one is
+        // mirrored below.
+        let pieces = prg
+            .chunks(size)
+            .zip(&windows)
+            .map(|(bank, w)| Disassembler::new(bank.to_vec(), w.end - size as u32, cpu))
+            .collect::<Result<_, _>>()?;
+        Ok(Rom {
+            map: Map::Nes(windows),
+            cpu,
+            pieces,
+            entries: Vec::new(),
+            traced: false,
+            hints: Hints::default(),
+        })
+    }
+
+    /// The bank byte the addresses of piece `index` carry beyond those it
+    /// is disassembled at.
+    fn base(&self, index: usize) -> u32 {
+        match self.map {
+            Map::Snes(_) => 0,
+            Map::Nes(_) => (index as u32) << 16,
+        }
+    }
+
+    /// The address each piece is disassembled at, with its bank byte, in
+    /// the order of the ROM.
     pub fn origins(&self) -> Vec<u32> {
-        self.pieces.iter().map(Disassembler::origin).collect()
+        (0..self.pieces.len())
+            .map(|i| self.base(i) | self.pieces[i].origin())
+            .collect()
     }
 
     /// The piece and offset that hold `addr`.
     fn locate(&self, addr: u32) -> Option<(usize, usize)> {
-        let (index, off) = self.mapping.place(addr)?;
+        let (index, off) = match &self.map {
+            Map::Snes(mapping) => mapping.place(addr)?,
+            Map::Nes(windows) => {
+                let (index, low) = ((addr >> 16) as usize, addr & 0xFFFF);
+                let covers = |w: &&Window| (w.start..w.end).contains(&low);
+                let index = match windows.get(index).filter(covers) {
+                    Some(_) => index,
+                    None => windows.iter().position(|w| w.fixed && covers(&w))?,
+                };
+                let size = self.pieces[index].data().len() as u32;
+                (index, ((low - windows[index].start) % size) as usize)
+            }
+        };
         (off < self.pieces.get(index)?.data().len()).then_some((index, off))
     }
 
@@ -203,29 +344,57 @@ impl Rom {
         self.locate(addr).map(|(i, off)| self.pieces[i].data()[off])
     }
 
+    /// The piece that holds `addr`, and the address there it is
+    /// disassembled at.
+    fn piece_of(&self, addr: u32) -> Option<(usize, u32)> {
+        match self.map {
+            Map::Snes(_) => self
+                .pieces
+                .iter()
+                .position(|p| {
+                    addr.checked_sub(p.origin())
+                        .is_some_and(|off| (off as usize) < p.data().len())
+                })
+                .map(|i| (i, addr)),
+            Map::Nes(_) => self
+                .locate(addr)
+                .map(|(i, off)| (i, self.pieces[i].origin() + off as u32)),
+        }
+    }
+
     /// Name an address of a piece, as [`Disassembler::add_label`] does. A
     /// name for an address outside the pieces is not needed for any
     /// line and is dropped.
     pub fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error> {
-        match self.pieces.iter_mut().find(|p| {
-            addr.checked_sub(p.origin())
-                .is_some_and(|off| (off as usize) < p.data().len())
-        }) {
-            Some(piece) => piece.add_label(addr, name),
-            None if addr > Cpu::M65816.max_address() => Err(Error::NoSuchAddress {
+        match self.piece_of(addr) {
+            Some((i, at)) => self.pieces[i].add_label(at, name),
+            None if addr > 0xFF_FFFF => Err(Error::NoSuchAddress {
                 address: addr,
-                cpu: Cpu::M65816,
+                cpu: self.cpu,
             }),
             None => Ok(()),
         }
     }
 
-    /// Mark `start..=end` as data, in the addresses of the pieces.
+    /// Mark `start..=end` as data, in the addresses of the pieces. On the
+    /// NES both ends have to lie in the same piece, or outside all.
     pub fn add_data(&mut self, start: u32, end: u32) -> Result<(), Error> {
-        for piece in &mut self.pieces {
-            piece.add_data(start, end)?;
+        if let Map::Snes(_) = self.map {
+            for piece in &mut self.pieces {
+                piece.add_data(start, end)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        if start > end {
+            return Err(Error::EmptyRange { start, end });
+        }
+        match (self.piece_of(start), self.piece_of(end)) {
+            (None, None) if end <= 0xFF_FFFF => Ok(()),
+            (Some((i, from)), Some((j, to))) if i == j && from <= to => {
+                self.pieces[i].add_data(from, to)
+            }
+            _ => Err(Error::SplitRange { start, end }),
+        }
     }
 
     /// Trace from `addr`, which the mapping has to place in the ROM, with
@@ -278,9 +447,22 @@ impl Rom {
     /// Switch to tracing and add the interrupt vectors of bank zero as
     /// entries with 8-bit registers, as [`Disassembler::trace_vectors`]
     /// does. Returns the addresses added.
+    /// On the NES, the vectors of every piece in whose window they lie:
+    /// the fixed bank, or each bank of a board without one.
     pub fn trace_vectors(&mut self) -> Vec<u32> {
         self.traced = true;
-        let added = vector_targets(Cpu::M65816, |addr| self.read(addr));
+        let added: Vec<u32> = match &self.map {
+            Map::Snes(_) => vector_targets(self.cpu, |addr| self.read(addr)),
+            Map::Nes(windows) => (0..windows.len())
+                .filter(|&i| (windows[i].start..windows[i].end).contains(&0xFFFA))
+                .flat_map(|i| {
+                    let base = self.base(i);
+                    vector_targets(self.cpu, |addr| self.read(base | addr))
+                        .into_iter()
+                        .map(move |target| base | target)
+                })
+                .collect(),
+        };
         self.entries
             .extend(added.iter().map(|&target| (target, Widths::default())));
         added
@@ -325,19 +507,24 @@ impl Rom {
         let segments: Vec<Segment> = self
             .pieces
             .iter()
-            .map(|p| Segment {
+            .enumerate()
+            .map(|(i, p)| Segment {
                 data: p.data(),
-                origin: p.origin(),
+                origin: self.base(i) | p.origin(),
                 marked: p.marked(),
             })
             .collect();
-        Some(trace(
-            Cpu::M65816,
-            &segments,
-            &self.entries,
-            &self.hints,
-            |addr| self.locate(addr),
-        ))
+        let mut layouts = trace(self.cpu, &segments, &self.entries, &self.hints, |addr| {
+            self.locate(addr)
+        });
+        // Warnings and tables keep the bank byte; the names a piece
+        // defines are in the addresses it is disassembled at.
+        for layout in &mut layouts {
+            for target in &mut layout.targets {
+                *target &= self.cpu.max_address();
+            }
+        }
+        Some(layouts)
     }
 
     /// What tracing found questionable, ordered by address. Empty
@@ -346,17 +533,22 @@ impl Rom {
         self.findings().warnings
     }
 
-    /// The lines of every piece, in the order of the ROM.
+    /// The lines of every piece, in the order of the ROM, at addresses
+    /// with the bank byte of the piece.
     pub fn disassemble(&self) -> Vec<DisassembledLine> {
-        match self.layouts() {
-            Some(layouts) => self
-                .pieces
-                .iter()
-                .zip(layouts)
-                .flat_map(|(piece, layout)| piece.disassemble_with(layout))
-                .collect(),
-            None => self.pieces.iter().flat_map(|p| p.disassemble()).collect(),
+        let mut layouts = self.layouts().map(Vec::into_iter);
+        let mut lines = Vec::new();
+        for (i, piece) in self.pieces.iter().enumerate() {
+            let start = lines.len();
+            match layouts.as_mut().and_then(Iterator::next) {
+                Some(layout) => lines.extend(piece.disassemble_with(layout)),
+                None => lines.extend(piece.disassemble()),
+            }
+            for line in &mut lines[start..] {
+                line.address |= self.base(i);
+            }
         }
+        lines
     }
 
     /// The source of every piece, in the order of the ROM. Each assembles
@@ -480,6 +672,93 @@ mod tests {
         rom[0x1_0000..].fill(2);
         assert_eq!(checksum_of(&rom), Some((0x1_0000 + 2 * 2 * 0x8000) as u16));
         assert_eq!(checksum_of(&[1; 0x1_8001]), None);
+    }
+
+    #[test]
+    fn nes_banks_reach_their_own_and_the_fixed_ones() {
+        // UxROM of three 16K banks. Bank 0 at $8000: JSR $C003; RTS. The
+        // fixed bank at $C000: JMP $8000 (which bank is switched in is not
+        // known); RTS. Reset at $C000.
+        let mut prg = vec![0u8; 0xC000];
+        prg[..4].copy_from_slice(&[0x20, 0x03, 0xC0, 0x60]);
+        prg[0x8000..0x8004].copy_from_slice(&[0x4C, 0x00, 0x80, 0x60]);
+        prg[0xBFFC..0xBFFE].copy_from_slice(&[0x00, 0xC0]);
+        let mut r = Rom::nes(&prg, Board::Last16, Cpu::M6502).unwrap();
+        assert_eq!(r.origins(), [0x00_8000, 0x01_8000, 0x02_C000]);
+        assert_eq!(r.locate(0x00_C003), Some((2, 3)));
+        assert_eq!(r.locate(0x01_8001), Some((1, 1)));
+        assert_eq!(r.locate(0x02_8000), None);
+        assert_eq!(r.locate(0x05_8000), None);
+        assert_eq!(r.trace_vectors(), [0x02_C000]);
+        let lines = r.disassemble();
+        assert_eq!(lines[0].text, ".byte $20,$03,$c0,$60,$00,$00,$00,$00");
+        assert_eq!(lines[0].address, 0x00_8000);
+        // Bank 0 is reached once it is named as an entry; its call goes
+        // to the fixed bank, whose names its source cannot use (each bank
+        // assembles alone).
+        r.add_entry(0x00_8000, Widths::default()).unwrap();
+        r.add_label(0x00_C003, "done").unwrap();
+        let sources = r.sources();
+        assert!(sources[0].starts_with(".org $8000\nL8000:\n        jsr $c003\n        rts\n"));
+        assert!(sources[2].starts_with(".org $c000\nLc000:\n        jmp $8000\ndone:\n"));
+        let lines = r.disassemble();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.address == 0x02_C003 && l.text == "rts")
+        );
+        assert!(r.warnings().is_empty());
+        // Data ranges stay within one bank.
+        assert_eq!(r.add_data(0x02_C010, 0x02_C01F), Ok(()));
+        assert_eq!(
+            r.add_data(0x00_BFFF, 0x02_C000),
+            Err(Error::SplitRange {
+                start: 0x00_BFFF,
+                end: 0x02_C000
+            })
+        );
+    }
+
+    #[test]
+    fn nes_boards_place_their_banks() {
+        // 16K that does not switch: mirrored at $8000 and $C000.
+        let r = Rom::nes(&[0; 0x4000], Board::Fixed, Cpu::M6502).unwrap();
+        assert_eq!(r.origins(), [0xC000]);
+        assert_eq!(r.locate(0x8001), Some((0, 1)));
+        assert_eq!(r.locate(0xC001), Some((0, 1)));
+        // Sizes that do not fit the banks of the board.
+        for (len, board) in [
+            (0xC000, Board::Fixed),
+            (0x1000, Board::Fixed),
+            (0x2000, Board::Last8),
+            (0x9000, Board::Last16),
+            (0xC000, Board::Whole32),
+            (0x202000, Board::Last8),
+        ] {
+            assert!(
+                Rom::nes(&vec![0; len], board, Cpu::M6502).is_err(),
+                "{len:#x}"
+            );
+        }
+        // 32K of MMC1 or UxROM: nothing to switch.
+        let r = Rom::nes(&[0; 0x8000], Board::Last16, Cpu::M6502).unwrap();
+        assert_eq!(r.origins(), [0x8000]);
+        // MMC3: 8K banks; one whose jumps go to $A000 is placed there, the
+        // last two are fixed.
+        let mut prg = vec![0u8; 0x8000];
+        prg[0x2000..0x2003].copy_from_slice(&[0x20, 0x10, 0xA0]);
+        let r = Rom::nes(&prg, Board::Last8, Cpu::M6502).unwrap();
+        assert_eq!(r.origins(), [0x00_8000, 0x01_A000, 0x02_C000, 0x03_E000]);
+        assert_eq!(r.locate(0x01_A010), Some((1, 0x10)));
+        assert_eq!(r.locate(0x01_8010), None);
+        assert_eq!(r.locate(0x00_D000), Some((2, 0x1000)));
+        // 32K banks with no fixed one: the vectors of each are entries.
+        let mut prg = vec![0u8; 0x1_0000];
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        prg[0xFFFC..0xFFFE].copy_from_slice(&[0x00, 0x90]);
+        let mut r = Rom::nes(&prg, Board::Whole32, Cpu::M6502).unwrap();
+        assert_eq!(r.trace_vectors(), [0x00_8000, 0x01_9000]);
+        assert_eq!(r.locate(0x9000), Some((0, 0x1000)));
     }
 
     #[test]

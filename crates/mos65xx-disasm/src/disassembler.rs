@@ -93,6 +93,12 @@ pub enum Error {
     RomSize(usize),
     /// A data range whose end lies before its start.
     EmptyRange { start: u32, end: u32 },
+    /// A data range of a ROM that starts and ends in different pieces.
+    SplitRange { start: u32, end: u32 },
+    /// The header of an iNES file cannot be used, for this reason.
+    BadHeader(&'static str),
+    /// An iNES mapper whose PRG switching is not known.
+    Mapper(u16),
 }
 
 impl fmt::Display for Error {
@@ -129,6 +135,18 @@ impl fmt::Display for Error {
                 "the range {}-{} ends before it starts",
                 address(*start),
                 address(*end)
+            ),
+            Error::SplitRange { start, end } => write!(
+                f,
+                "the range {}-{} does not lie within one bank of the ROM",
+                address(*start),
+                address(*end)
+            ),
+            Error::BadHeader(why) => write!(f, "iNES header: {why}"),
+            Error::Mapper(n) => write!(
+                f,
+                "iNES mapper {n} is not supported (known: {})",
+                crate::nes::Board::KNOWN
             ),
         }
     }
@@ -717,7 +735,7 @@ const DATA_PER_LINE: usize = 8;
 #[derive(Default)]
 pub(crate) struct Layout {
     starts: Vec<Option<Widths>>,
-    targets: Vec<u32>,
+    pub targets: Vec<u32>,
     pub warnings: Vec<Warning>,
     pub tables: Vec<Table>,
     pub dispatchers: Vec<u32>,

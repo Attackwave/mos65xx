@@ -303,7 +303,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `input` | Binary image to disassemble; `-` reads stdin |
 | `-o, --output FILE` | Output file; default and `-`: stdout |
 | `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`); with a bank byte on the 65C816 |
-| `-c, --cpu NAME` | CPU level (default `6502`; with `--map` `65816`, the only level it takes) |
+| `-c, --cpu NAME` | CPU level (default `6502`; with `--map lorom\|hirom` `65816`, the only level it takes; with `--map nes` any but `65816`) |
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
 | `--source` | Emit assembler source instead of a listing |
 | `--symbols FILE` | Symbol file, repeatable (see below) |
@@ -313,7 +313,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 | `--table START-END[:long][:a16][:i16]` | Treat the inclusive range as a table of code pointers and trace from each, repeatable; implies `--trace` |
 | `--auto` | Trace and follow the tables tracing finds itself (see below); implies `--trace` |
 | `--dispatch ADDR[:long]` | Read every call to the routine at `ADDR` as followed by a table of code pointers, repeatable; implies `--trace` |
-| `--map lorom\|hirom\|auto` | Read the input as a whole 65C816 cartridge ROM; `auto` reads the mapping from its internal header; conflicts with `-a` (see below) |
+| `--map lorom\|hirom\|nes\|auto` | Read the input as a whole cartridge ROM: a 65C816 one, or the PRG of an iNES file; `auto` tells from the file; conflicts with `-a` (see below) |
 
 ### Linear and tracing mode
 
@@ -330,7 +330,7 @@ What tracing cannot see stays data, and needs an `--entry` or a `--table` to bec
 
 - targets of jumps through memory: `jmp ($1234)`, `jmp ($1234,x)`, jump tables, an address pushed for `rts` or `rtl`;
 - code behind data that a called routine skips on return (`jsr print` followed by its text): there the path runs on into the data, which `--data` prevents;
-- code entered only from another image, such as another bank, unless the whole ROM is read with `--map`.
+- code entered only from another image, such as another bank, unless the whole ROM is read with `--map`; on the NES, a bank that is switched in at run time.
 
 `--auto` finds the most common of these tables itself (see below).
 
@@ -357,7 +357,7 @@ The length of an immediate operand depends on register widths that only the runn
 
 ### Cartridge ROMs
 
-`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. `--map auto` reads the mapping from the internal header at `$7FC0` (LoROM) or `$FFC0` (HiROM) of the ROM, and names it on stderr: a candidate counts its map mode, a checksum that matches its complement and the ROM, a size byte that fits, and a printable title, and is out where its reset vector points below `$8000`. A ROM hack with a stale checksum is still told by the rest, and where only one candidate has a reset vector into the ROM area, it wins on that alone. Where neither wins clearly, the run fails and asks for the mapping. Coprocessor games (SuperFX, SA-1) and Satellaview dumps are read as plain LoROM or HiROM at best; code that runs on a coprocessor is not 65C816 code. The mapping cuts the ROM into the pieces the cartridge places in the address space:
+`--map lorom` or `--map hirom` reads the input as a whole 65C816 cartridge ROM of up to 4 MiB. A 512-byte copier header, recognizable by a size of 512 more than a multiple of 1K, is skipped. `--map auto` takes a file that starts with the iNES signature for an NES ROM (see [NES ROMs](#nes-roms)); otherwise it reads the mapping from the internal header at `$7FC0` (LoROM) or `$FFC0` (HiROM) of the ROM, and names it on stderr: a candidate counts its map mode, a checksum that matches its complement and the ROM, a size byte that fits, and a printable title, and is out where its reset vector points below `$8000`. A ROM hack with a stale checksum is still told by the rest, and where only one candidate has a reset vector into the ROM area, it wins on that alone. Where neither wins clearly, the run fails and asks for the mapping. Coprocessor games (SuperFX, SA-1) and Satellaview dumps are read as plain LoROM or HiROM at best; code that runs on a coprocessor is not 65C816 code. The mapping cuts the ROM into the pieces the cartridge places in the address space:
 
 | Mapping | Pieces | Mirrors that reach them |
 |---------|--------|-------------------------|
@@ -374,6 +374,29 @@ With `--source`, `-o` names a directory, created if missing, that receives one f
 mos65xx-disasm --map auto --auto --source -o game game.smc
 for f in game/bank_*.s; do mos65xx-asm -c 65816 "$f" -o "${f%.s}.bin"; done
 cat game/bank_*.bin > again.sfc   # the ROM without its copier header
+```
+
+### NES ROMs
+
+`--map nes` reads an iNES or NES 2.0 file (`--map auto` does too, by its signature) and disassembles its PRG at the 6502 level; `-c 6502x` adds the undocumented opcodes some games use. The CHR is graphics and is not read. A trainer is skipped. stderr names the mapper and the PRG size. Old dumps often carry a dumper's signature in bytes 7 to 15 of the header; then only byte 6 gives the mapper, as the NES 2.0 specification says, and stderr says so. A header is taken for NES 2.0 only where the sizes it gives fit the file, and not where the file is exactly what the iNES sizes say and not what the NES 2.0 sizes say. The PRG is cut into the banks the mapper switches:
+
+| Mappers | Boards | Banks |
+|---------|--------|-------|
+| 0, 3, 87, 185 | NROM, CNROM and others that switch only CHR | 8K, 16K or 32K that never move; 16K is mirrored at `$8000` and `$C000` |
+| 1, 2, 71, 94 | MMC1, UxROM | 16K switched in at `$8000`, the last fixed at `$C000` (MMC1 in the mode it powers up in) |
+| 4, 118, 119 | MMC3 | 8K switched in at `$8000` or `$A000`, the last two fixed at `$C000` and `$E000` (PRG mode 0) |
+| 7, 11, 34, 66, 79 | AxROM, Color Dreams, BNROM, GxROM, NINA | 32K switched in at `$8000`, none fixed |
+
+Other mappers are refused. A PRG of 32K at most switches nothing and is read as if it did not switch. An MMC3 bank goes to `$A000` where more of its `jsr` and `jmp` operands point there than to `$8000`–`$9FFF`.
+
+The 6502 has no bank byte, so the disassembler lends one: the bank byte of an address is the index of the bank in the PRG. The second bank of a UxROM is `$018000`–`$01BFFF`, its fixed one, the last of eight, starts at `$07C000`. `--entry`, `--table`, `--data`, `--symbols`, the listing and the warnings use these addresses. An address without a bank byte is one of the first bank, or of a fixed bank if the first does not cover it, so `--entry '$c123'` reaches the fixed bank of a UxROM. Each bank's source is disassembled at its CPU address (`.org $8000`), so it assembles back to its bank with `mos65xx-asm` at the 6502 level; `bank_00.s`, `bank_01.s` and so on are, in order, the PRG.
+
+Tracing starts at the vectors of each bank that covers `$FFFA`: the fixed bank, or every bank of a board without one. A jump, call, branch or table pointer reaches its own bank and the fixed ones. Which bank is switched in at the time is not followed: code in a fixed bank that jumps into the switched window ends there, so the switched banks stay data unless an `--entry` with their bank byte, or a table in them, leads into them. Code in a fixed bank reached from such an entry runs on in the bank of that entry. So a board without switching typically comes out with about a quarter of its PRG as code, and the others with a few percent: mostly their fixed bank, as far as no jump through memory stops the path.
+
+```sh
+mos65xx-disasm --map auto --auto --source -o game game.nes
+for f in game/bank_*.s; do mos65xx-asm "$f" -o "${f%.s}.bin"; done
+cat game/bank_*.bin > prg.bin     # the PRG of game.nes
 ```
 
 ### Bytes printed as data
@@ -436,11 +459,12 @@ cargo test
 
 ### Fuzzing
 
-Three [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets live in `fuzz/` and need a nightly toolchain:
+Four [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets live in `fuzz/` and need a nightly toolchain:
 
 ```sh
 cargo +nightly fuzz run assembler_pipeline   # arbitrary source text, file access off
 cargo +nightly fuzz run disassemble          # arbitrary images: the lines cover the image
+cargo +nightly fuzz run nes                  # arbitrary iNES files: the lines cover the PRG
 cargo +nightly fuzz run roundtrip            # disassemble with given names, reassemble, compare
 ```
 

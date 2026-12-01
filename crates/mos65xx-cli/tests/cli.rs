@@ -610,6 +610,67 @@ fn a_rom_is_traced_across_its_banks() {
 }
 
 #[test]
+fn an_nes_rom_is_traced_bank_by_bank() {
+    let s = Scratch::new("nes");
+    // UxROM (mapper 2) of three 16K banks, with an old dumper's signature
+    // in the header and some CHR. Bank 0 at $8000: JSR $C003; RTS. The
+    // fixed bank: JMP $8000; RTS; reset at $C000.
+    let mut file = b"NES\x1A\x03\x01\x20DiskDude!".to_vec();
+    let mut prg = vec![0u8; 0xC000];
+    prg[..4].copy_from_slice(&[0x20, 0x03, 0xC0, 0x60]);
+    prg[0x8000..0x8004].copy_from_slice(&[0x4C, 0x00, 0x80, 0x60]);
+    prg[0xBFFC..0xBFFE].copy_from_slice(&[0x00, 0xC0]);
+    file.extend_from_slice(&prg);
+    file.extend_from_slice(&[0xAA; 0x2000]);
+    s.file("game.nes", &file);
+    let out = s.run(
+        DISASM,
+        &[
+            "--map", "auto", "--trace", "--source", "-o", "src", "game.nes",
+        ],
+    );
+    ok(&out);
+    let err = stderr(&out);
+    assert!(err.contains("note: --map auto: nes"), "{err}");
+    assert!(
+        err.contains("note: iNES mapper 2, 48K PRG; bytes 7-15"),
+        "{err}"
+    );
+    for (bank, piece) in ["00", "01", "02"].iter().zip(prg.chunks(0x4000)) {
+        let name = format!("src/bank_{bank}.s");
+        ok(&s.run(ASM, &[&name, "-o", "piece.bin"]));
+        assert_eq!(s.read("piece.bin"), piece, "{bank}");
+    }
+    // Which bank the jump goes to is not known, so nothing reaches the
+    // RTS but the call of bank 0.
+    let fixed = String::from_utf8(s.read("src/bank_02.s")).unwrap();
+    assert!(
+        fixed.starts_with(".org $c000\nLc000:\n        jmp $8000\n        .byte $60,"),
+        "{fixed}"
+    );
+    // The listing carries the bank; an entry with one traces bank 0.
+    let out = s.run(DISASM, &["--map", "nes", "--entry", "$008000", "game.nes"]);
+    ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("L8000:\n8000:  jsr $c003\n"), "{text}");
+    assert!(text.contains("Lc000:\n02c000:  jmp $8000\n"), "{text}");
+    fails_with(
+        &s.run(DISASM, &["--map", "nes", "-c", "65816", "game.nes"]),
+        "runs a 6502",
+    );
+    file[6] = 0x50;
+    s.file("odd.nes", &file);
+    fails_with(
+        &s.run(DISASM, &["--map", "nes", "odd.nes"]),
+        "iNES mapper 5 is not supported",
+    );
+    fails_with(
+        &s.run(DISASM, &["--map", "nes", "piece.bin"]),
+        "not an iNES file",
+    );
+}
+
+#[test]
 fn no_run_replaces_a_file_it_reads() {
     let s = Scratch::new("reads");
     s.file("defs.inc", "V = 7\n");
