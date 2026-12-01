@@ -83,15 +83,15 @@ impl Mapping {
     /// complement, the map mode, the size, the title and a reset vector
     /// into the ROM area count for each candidate, and one has to win
     /// with a minimum score. A header that a ROM hack left with a stale checksum
-    /// still counts through the rest. Where only one candidate has a
-    /// reset vector into the ROM area at all, it wins on that alone.
+    /// still counts through the rest. Where only one candidate can be a
+    /// header at all, it needs a lower score of its own.
     pub fn detect(rom: &[u8]) -> Option<Mapping> {
         match (
             header_score(rom, Mapping::LoRom),
             header_score(rom, Mapping::HiRom),
         ) {
-            (Some(_), None) => Some(Mapping::LoRom),
-            (None, Some(_)) => Some(Mapping::HiRom),
+            (Some(lo), None) if lo >= MIN_SOLE_SCORE => Some(Mapping::LoRom),
+            (None, Some(hi)) if hi >= MIN_SOLE_SCORE => Some(Mapping::HiRom),
             (Some(lo), Some(hi)) if lo >= MIN_SCORE && lo > hi => Some(Mapping::LoRom),
             (Some(lo), Some(hi)) if hi >= MIN_SCORE && hi > lo => Some(Mapping::HiRom),
             _ => None,
@@ -102,6 +102,10 @@ impl Mapping {
 /// The least score a header needs: a matching map mode and one more
 /// sign, or the checksum pair.
 const MIN_SCORE: u32 = 3;
+/// The least score of the only candidate that can be a header: a
+/// matching map mode, the checksum pair, or the size and the title.
+/// Arbitrary data scores less nearly always.
+const MIN_SOLE_SCORE: u32 = 2;
 
 /// How well the bytes where `mapping` keeps its header look like one;
 /// none where it cannot be one at all.
@@ -387,22 +391,12 @@ impl Rom {
         self.locate(addr).map(|(i, off)| self.pieces[i].data()[off])
     }
 
-    /// The piece that holds `addr`, and the address there it is
-    /// disassembled at.
+    /// The piece that holds `addr`, any address the mapping places there
+    /// (a mirror bank on the SNES among them), and the address there it
+    /// is disassembled at.
     fn piece_of(&self, addr: u32) -> Option<(usize, u32)> {
-        match self.map {
-            Map::Snes(_) => self
-                .pieces
-                .iter()
-                .position(|p| {
-                    addr.checked_sub(p.origin())
-                        .is_some_and(|off| (off as usize) < p.data().len())
-                })
-                .map(|i| (i, addr)),
-            Map::Nes(_) => self
-                .locate(addr)
-                .map(|(i, off)| (i, self.pieces[i].origin() + off as u32)),
-        }
+        self.locate(addr)
+            .map(|(i, off)| (i, self.pieces[i].origin() + off as u32))
     }
 
     /// Name an address of a piece, as [`Disassembler::add_label`] does. A
@@ -419,10 +413,17 @@ impl Rom {
         }
     }
 
-    /// Mark `start..=end` as data, in the addresses of the pieces. On the
-    /// NES both ends have to lie in the same piece, or outside all.
+    /// Mark `start..=end` as data, any addresses the mapping places in
+    /// the ROM. On the NES both ends have to lie in the same piece, or
+    /// outside all; on the SNES a range across pieces is marked in the
+    /// addresses they are disassembled at.
     pub fn add_data(&mut self, start: u32, end: u32) -> Result<(), Error> {
-        if let Map::Snes(_) = self.map {
+        if let Map::Snes(_) = self.map
+            && !matches!(
+                (self.piece_of(start), self.piece_of(end)),
+                (Some((i, _)), Some((j, _))) if i == j
+            )
+        {
             for piece in &mut self.pieces {
                 piece.add_data(start, end)?;
             }
@@ -658,10 +659,11 @@ mod tests {
             sources[1],
             ".org $018000\n        .a16\nL018000:\n        lda #$1234\n        rtl\n        .byte $ea,$00,$00,$00\n"
         );
-        // Labels and data go to the piece that holds them.
-        r.add_label(0x01_8004, "spare").unwrap();
+        // Labels and data go to the piece that holds them, also when given
+        // in a mirror bank.
+        r.add_label(0x81_8004, "spare").unwrap();
         r.add_label(0x7E_0000, "ram").unwrap();
-        r.add_data(0x01_8003, 0x01_8003).unwrap();
+        r.add_data(0x81_8003, 0x81_8003).unwrap();
         assert!(r.sources()[1].contains("spare:\n"));
         assert_eq!(r.warnings().len(), 1);
     }
@@ -697,9 +699,13 @@ mod tests {
         let mut ram = lo.clone();
         ram[0x7FFD] = 0x12;
         assert_eq!(Mapping::detect(&ram), None);
-        // An empty header, but only one place has a reset vector.
+        // Only one place has a reset vector: that alone, which arbitrary
+        // data has as often as not, is no header; with its map mode too,
+        // it is.
         let mut bare = vec![0; 0x2_0000];
         bare[0x7FFD] = 0x80;
+        assert_eq!(Mapping::detect(&bare), None);
+        bare[0x7FD5] = 0x20;
         assert_eq!(Mapping::detect(&bare), Some(Mapping::LoRom));
         assert_eq!(Mapping::detect(&[0; 0x100]), None);
         // Two headers, each with all but the checksum right: no guess.

@@ -598,10 +598,12 @@ fn a_rom_is_traced_across_its_banks() {
         &s.run(DISASM, &["--map", "auto", "blank.smc"]),
         "give --map lorom or --map hirom",
     );
-    // No header, but only the LoROM place has a reset vector.
-    let out = s.run(DISASM, &["--map", "auto", "--trace", "game.smc"]);
-    ok(&out);
-    assert!(stderr(&out).contains("note: --map auto: lorom"));
+    // No header, but only the LoROM place has a reset vector: that alone
+    // does not tell.
+    fails_with(
+        &s.run(DISASM, &["--map", "auto", "--trace", "game.smc"]),
+        "give --map lorom or --map hirom",
+    );
     // With a LoROM header after the copier header: map mode $20, a
     // 64K size, a title, and the checksum pair.
     let mut named = rom.clone();
