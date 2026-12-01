@@ -1235,6 +1235,9 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             }
             layout.starts[off] = Some(widths);
             code[off..end].fill(true);
+            let pushed = (self.tables && d.mnemonic == "rts")
+                .then(|| Pointers::pushed(segment.data, &layout.starts, off, d.addr & !0xFFFF))
+                .flatten();
             let mut next = state.after(&d);
             let (mut target, falls_through) = flow(&d);
             // Where the path goes on, in the bank a write switched to.
@@ -1253,6 +1256,11 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 self.work.push((callee, State::new(next.widths), true));
                 self.read_table(following(&d), sizes, next.widths, s, at);
                 continue;
+            }
+            if let Some(p) = pushed {
+                // The routine returns to a pointer it pushed from a table.
+                let (targets, read) = self.table_targets(p, next.widths);
+                self.claim(&read, targets, next.widths);
             }
             if self.tables && d.mode == Mode::IndirectX {
                 let table = d.addr & !0xFFFF | operand(&d);
@@ -1383,70 +1391,84 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     /// `sizes` whose pointers cover the most bytes (two bytes on a tie):
     /// mark it as data, and trace its targets with `widths`.
     fn read_table(&mut self, start: u32, sizes: &[u32], widths: Widths, segment: usize, from: u32) {
-        let Some((size, targets)) = sizes
+        let Some((size, (targets, read))) = sizes
             .iter()
-            .map(|&size| (size, self.table_targets(start, size, widths)))
-            .max_by_key(|(size, targets)| (targets.len() * *size as usize, *size == 2))
+            .map(|&size| {
+                (
+                    size,
+                    self.table_targets(Pointers::table(start, size), widths),
+                )
+            })
+            .max_by_key(|(size, (_, read))| (read.len(), *size == 2))
         else {
             return;
         };
         let Some((s, off)) = (self.resolve)(start).filter(|_| !targets.is_empty()) else {
             return;
         };
-        let len = size * targets.len() as u32;
-        for addr in start..start + len {
+        let first = self.segments[s].origin + off as u32;
+        self.layouts[segment].tables.push(Table {
+            start: first,
+            end: first + read.len() as u32 - 1,
+            long: size == 3,
+            from,
+        });
+        self.claim(&read, targets, widths);
+    }
+
+    /// Mark the bytes `read` as data and trace `targets` with `widths`.
+    fn claim(&mut self, read: &[u32], targets: Vec<u32>, widths: Widths) {
+        for &addr in read {
             if let Some((s, off)) = (self.resolve)(addr) {
                 self.marked[s][off] = true;
             }
         }
-        let first = self.segments[s].origin + off as u32;
-        self.layouts[segment].tables.push(Table {
-            start: first,
-            end: first + len - 1,
-            long: size == 3,
-            from,
-        });
         for target in targets.into_iter().rev() {
             self.work.push((target, State::new(widths), true));
         }
     }
 
-    /// The targets of the table at `start` with pointers of `size` bytes:
-    /// up to the first pointer that lies in code, in data, outside the
-    /// bank or where an earlier one leads, or that leads somewhere code
-    /// cannot start. A two-byte pointer is an address in the bank of the
-    /// table.
-    fn table_targets(&self, start: u32, size: u32, widths: Widths) -> Vec<u32> {
-        let mut targets = Vec::new();
+    /// The targets of the pointers `p` and the bytes they take: up to the
+    /// first pointer with a byte in code, in data, outside the bank of
+    /// the first pointer or in an earlier pointer, or that leads into the
+    /// table, where an earlier one leads, or somewhere code cannot start.
+    fn table_targets(&self, p: Pointers, widths: Widths) -> (Vec<u32>, Vec<u32>) {
+        let bank = p.lo & !0xFFFF;
+        let (mut targets, mut read) = (Vec::new(), Vec::new());
         while targets.len() < MAX_TABLE {
-            let at = start + size * targets.len() as u32;
-            if (at & 0xFFFF) + size > 0x1_0000 {
-                break;
-            }
+            let i = p.stride * targets.len() as u32;
+            let bytes = &[p.lo + i, p.hi + i, p.hi + i + 1][..if p.long { 3 } else { 2 }];
             let mut value = 0;
-            for addr in (at..at + size).rev() {
+            for &addr in bytes.iter().rev() {
                 match (self.resolve)(addr) {
-                    Some((s, off)) if !self.code[s][off] && !self.marked[s][off] => {
+                    Some((s, off))
+                        if addr & !0xFFFF == bank
+                            && !self.code[s][off]
+                            && !self.marked[s][off]
+                            && !read.contains(&addr) =>
+                    {
                         value = value << 8 | u32::from(self.segments[s].data[off]);
                     }
-                    _ => return targets,
+                    _ => return (targets, read),
                 }
             }
-            let target = if size == 3 {
+            let target = if p.long {
                 value
             } else {
-                start & !0xFFFF | value
+                bank | (value + p.plus) & 0xFFFF
             };
             // A table ends where code it leads to starts.
-            if (start..at + size).contains(&target)
-                || targets.iter().any(|t| (at..at + size).contains(t))
+            if read.contains(&target)
+                || bytes.contains(&target)
+                || targets.iter().any(|t| bytes.contains(t))
                 || !self.may_start_code(target, widths)
             {
                 break;
             }
+            read.extend_from_slice(bytes);
             targets.push(target);
         }
-        targets
+        (targets, read)
     }
 
     /// Whether code can start at `target`: a byte the segments hold, not
@@ -1621,6 +1643,62 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             }
         }
         Ok(returns)
+    }
+}
+
+/// Where the pointers of a table lie: pointer `i` takes its low byte from
+/// `lo + stride * i`, its high byte from `hi + stride * i` and, if
+/// `long`, its bank from the byte after; it leads `plus` bytes further.
+#[derive(Clone, Copy)]
+struct Pointers {
+    lo: u32,
+    hi: u32,
+    stride: u32,
+    long: bool,
+    plus: u32,
+}
+
+impl Pointers {
+    /// A table at `start` of pointers of `size` bytes.
+    fn table(start: u32, size: u32) -> Self {
+        Self {
+            lo: start,
+            hi: start + 1,
+            stride: size,
+            long: size == 3,
+            plus: 0,
+        }
+    }
+
+    /// The pointers an `RTS` at `off` in `data` returns through, in
+    /// `bank`, if the code before it pushes one from a table, high byte
+    /// first: `LDA hi,X; PHA; LDA lo,X; PHA; RTS`, or with Y. Both loads
+    /// must be traced code with an 8-bit accumulator. The pointers are
+    /// one less than their targets; the high bytes follow the low bytes,
+    /// or lie in a table of their own.
+    fn pushed(data: &[u8], starts: &[Option<Widths>], off: usize, bank: u32) -> Option<Self> {
+        let at = off.checked_sub(8)?;
+        let [load, hl, hh, 0x48, again, ll, lh, 0x48] = <[u8; 8]>::try_from(&data[at..off]).ok()?
+        else {
+            return None;
+        };
+        if load != again
+            || !matches!(load, 0xB9 | 0xBD)
+            || ![at, at + 4]
+                .iter()
+                .all(|&o| starts[o].is_some_and(|w| !w.a16))
+        {
+            return None;
+        }
+        let lo = bank | u32::from(u16::from_le_bytes([ll, lh]));
+        let hi = bank | u32::from(u16::from_le_bytes([hl, hh]));
+        Some(Self {
+            lo,
+            hi,
+            stride: if hi == lo + 1 { 2 } else { 1 },
+            long: false,
+            plus: 1,
+        })
     }
 }
 
@@ -2103,6 +2181,29 @@ L0809:
         assert_eq!(d.findings().tables, [table]);
         assert_eq!(texts(&d)[2], "asl a");
         assert!(d.warnings().is_empty());
+
+        // RTS to a pointer pushed from a table of words one less than
+        // their targets: RTS and NOP; RTS. The third word ($EA60) leads
+        // outside the image. Then the same with the high bytes in a
+        // table of their own, which the low bytes end at.
+        for (hi, table) in [
+            (0x0C, [0x0E, 0x80, 0x0F, 0x80]),
+            (0x0D, [0x0E, 0x0F, 0x80, 0x80]),
+        ] {
+            let mut data = vec![
+                0xA2, 0x00, 0xBD, hi, 0x80, 0x48, 0xBD, 0x0B, 0x80, 0x48, 0x60,
+            ];
+            data.extend(table);
+            data.extend([0x60, 0xEA, 0x60]);
+            let mut d = traced(&data, 0x8000, Cpu::M6502, &entry);
+            d.find_tables();
+            let bytes = format!(
+                ".byte ${:02x},${:02x},${:02x},${:02x}",
+                table[0], table[1], table[2], table[3]
+            );
+            assert_eq!(texts(&d)[6..], [bytes.as_str(), "rts", "nop", "rts"]);
+            assert!(d.warnings().is_empty());
+        }
 
         // JSR to a dispatcher that pulls its return address and jumps
         // through the pointer after it; the words behind the call lead
