@@ -1236,7 +1236,15 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             layout.starts[off] = Some(widths);
             code[off..end].fill(true);
             let pushed = (self.tables && d.mnemonic == "rts")
-                .then(|| Pointers::pushed(segment.data, &layout.starts, off, d.addr & !0xFFFF))
+                .then(|| {
+                    pushed(
+                        segment.data,
+                        &layout.starts,
+                        off,
+                        d.addr & !0xFFFF,
+                        self.cpu,
+                    )
+                })
                 .flatten();
             let mut next = state.after(&d);
             let (mut target, falls_through) = flow(&d);
@@ -1257,10 +1265,18 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 self.read_table(following(&d), sizes, next.widths, s, at);
                 continue;
             }
-            if let Some(p) = pushed {
-                // The routine returns to a pointer it pushed from a table.
-                let (targets, read) = self.table_targets(p, next.widths);
-                self.claim(&read, targets, next.widths);
+            // The routine returns to an address it pushed.
+            match pushed {
+                Some(Pushed::Table(p)) => {
+                    let (targets, read) = self.table_targets(p, next.widths);
+                    self.claim(&read, targets, next.widths);
+                }
+                Some(Pushed::Jump(to, back)) => {
+                    for addr in back.into_iter().chain([to]) {
+                        self.work.push((addr, State::new(next.widths), true));
+                    }
+                }
+                None => {}
             }
             if self.tables && d.mode == Mode::IndirectX {
                 let table = d.addr & !0xFFFF | operand(&d);
@@ -1669,36 +1685,62 @@ impl Pointers {
             plus: 0,
         }
     }
+}
 
-    /// The pointers an `RTS` at `off` in `data` returns through, in
-    /// `bank`, if the code before it pushes one from a table, high byte
-    /// first: `LDA hi,X; PHA; LDA lo,X; PHA; RTS`, or with Y. Both loads
-    /// must be traced code with an 8-bit accumulator. The pointers are
-    /// one less than their targets; the high bytes follow the low bytes,
-    /// or lie in a table of their own.
-    fn pushed(data: &[u8], starts: &[Option<Widths>], off: usize, bank: u32) -> Option<Self> {
-        let at = off.checked_sub(8)?;
-        let [load, hl, hh, 0x48, again, ll, lh, 0x48] = <[u8; 8]>::try_from(&data[at..off]).ok()?
-        else {
-            return None;
-        };
-        if load != again
-            || !matches!(load, 0xB9 | 0xBD)
-            || ![at, at + 4]
-                .iter()
-                .all(|&o| starts[o].is_some_and(|w| !w.a16))
-        {
-            return None;
-        }
-        let lo = bank | u32::from(u16::from_le_bytes([ll, lh]));
-        let hi = bank | u32::from(u16::from_le_bytes([hl, hh]));
-        Some(Self {
+/// Where an `RTS` goes when the traced code right before it pushes the
+/// address, one less than the target, high byte first.
+enum Pushed {
+    /// A pointer from a table, at the index of the path.
+    Table(Pointers),
+    /// A constant address and, when an address pushed before it is
+    /// where that code returns to, that one too.
+    Jump(u32, Option<u32>),
+}
+
+/// What the traced code right before the `RTS` at `off` in `data`
+/// pushes, in `bank`:
+/// - `LDA hi,X; PHA; LDA lo,X; PHA` (or with Y) with an 8-bit
+///   accumulator: a table, of words when `hi` is `lo + 1`, else of low
+///   bytes and of high bytes of their own;
+/// - `PEA to` (65816), with `PEA back` before it a call that returns to
+///   `back`.
+fn pushed(
+    data: &[u8],
+    starts: &[Option<Widths>],
+    off: usize,
+    bank: u32,
+    cpu: Cpu,
+) -> Option<Pushed> {
+    let before = |n: usize| off.checked_sub(n).map(|at| (at, &data[at..off]));
+    let word = |lo: u8, hi: u8| bank | u32::from(u16::from_le_bytes([lo, hi]));
+    let next = |lo: u8, hi: u8| bank | u32::from(u16::from_le_bytes([lo, hi]).wrapping_add(1));
+    if let Some((at, &[load @ (0xB9 | 0xBD), hl, hh, 0x48, again, ll, lh, 0x48])) = before(8)
+        && load == again
+        && [at, at + 4]
+            .iter()
+            .all(|&o| starts[o].is_some_and(|w| !w.a16))
+    {
+        let (lo, hi) = (word(ll, lh), word(hl, hh));
+        return Some(Pushed::Table(Pointers {
             lo,
             hi,
             stride: if hi == lo + 1 { 2 } else { 1 },
             long: false,
             plus: 1,
-        })
+        }));
+    }
+    if cpu != Cpu::M65816 {
+        return None;
+    }
+    let back = match before(6) {
+        Some((at, &[0xF4, lo, hi, 0xF4, ..])) if starts[at].is_some() => Some(next(lo, hi)),
+        _ => None,
+    };
+    match before(3) {
+        Some((at, &[0xF4, lo, hi])) if starts[at].is_some() => {
+            Some(Pushed::Jump(next(lo, hi), back))
+        }
+        _ => None,
     }
 }
 
@@ -2204,6 +2246,16 @@ L0809:
             assert_eq!(texts(&d)[6..], [bytes.as_str(), "rts", "nop", "rts"]);
             assert!(d.warnings().is_empty());
         }
+
+        // PEA of where to return to, PEA of where to go, RTS: a call of
+        // NOP; RTS that returns to NOP; RTS.
+        let data = [
+            0xF4, 0x08, 0x80, 0xF4, 0x06, 0x80, 0x60, 0xEA, 0x60, 0xEA, 0x60,
+        ];
+        let mut d = traced(&data, 0x8000, Cpu::M65816, &entry);
+        d.find_tables();
+        assert_eq!(texts(&d)[2..], ["rts", "nop", "rts", "nop", "rts"]);
+        assert!(d.warnings().is_empty());
 
         // JSR to a dispatcher that pulls its return address and jumps
         // through the pointer after it; the words behind the call lead
