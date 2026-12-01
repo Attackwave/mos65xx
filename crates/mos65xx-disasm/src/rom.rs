@@ -16,12 +16,14 @@
 //! [`Board`] switches. The 6502 sees 64K only, so the bank byte of an
 //! address names the piece instead; see [`Rom::nes`].
 
+use std::collections::{HashMap, HashSet};
+
 use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 
 use crate::disassembler::{
-    Banking, DisassembledLine, Disassembler, Error, Findings, Hints, Segment, Warning, trace,
-    vector_targets,
+    Banking, DisassembledLine, Disassembler, Error, Findings, Hints, MAX_NAMES, Segment, Warning,
+    trace, vector_targets,
 };
 use crate::nes::{Board, Switch};
 
@@ -214,6 +216,9 @@ pub struct Rom {
     entries: Vec<(u32, Widths)>,
     traced: bool,
     hints: Hints,
+    /// Every name given, at its address with the bank byte of its piece:
+    /// one name stands for one address across all pieces.
+    names: HashMap<String, u32>,
 }
 
 impl Rom {
@@ -235,6 +240,7 @@ impl Rom {
             entries: Vec::new(),
             traced: false,
             hints: Hints::default(),
+            names: HashMap::new(),
         })
     }
 
@@ -308,6 +314,7 @@ impl Rom {
             entries: Vec::new(),
             traced: false,
             hints: Hints::default(),
+            names: HashMap::new(),
         })
     }
 
@@ -404,7 +411,22 @@ impl Rom {
     /// line and is dropped.
     pub fn add_label(&mut self, addr: u32, name: &str) -> Result<(), Error> {
         match self.piece_of(addr) {
-            Some((i, at)) => self.pieces[i].add_label(at, name),
+            Some((i, at)) => {
+                let key = self.base(i) | at;
+                if self.names.get(name).is_some_and(|&other| other != key) {
+                    return Err(Error::DuplicateName(name.to_string()));
+                }
+                let old = self.pieces[i].label_at(at).map(str::to_string);
+                if old.is_none() && self.names.len() == MAX_NAMES {
+                    return Err(Error::TooManyNames);
+                }
+                self.pieces[i].add_label(at, name)?;
+                if let Some(old) = old {
+                    self.names.remove(&old);
+                }
+                self.names.insert(name.to_string(), key);
+                Ok(())
+            }
             None if addr > 0xFF_FFFF => Err(Error::NoSuchAddress {
                 address: addr,
                 cpu: self.cpu,
@@ -593,6 +615,27 @@ impl Rom {
             }
         }
         lines
+    }
+
+    /// The names given whose address carries no line of `lines`, at
+    /// addresses with the bank byte of their piece.
+    pub fn unplaced_labels(&self, lines: &[DisassembledLine]) -> Vec<(u32, &str)> {
+        let placed: HashSet<u32> = lines.iter().map(|line| line.address).collect();
+        let mut names: Vec<(u32, &str)> = self
+            .pieces
+            .iter()
+            .enumerate()
+            .flat_map(|(i, piece)| {
+                let base = self.base(i);
+                piece
+                    .unplaced_labels(&[])
+                    .into_iter()
+                    .map(move |(addr, name)| (base | addr, name))
+            })
+            .filter(|(addr, _)| !placed.contains(addr))
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// The source of every piece, in the order of the ROM. Each assembles

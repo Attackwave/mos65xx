@@ -370,6 +370,26 @@ fn run(args: Args) -> Result<(), String> {
             for name in &names {
                 clash(name)?;
             }
+            // The banks of another ROM left in the directory would be
+            // assembled along with these.
+            let stale = std::fs::read_dir(output)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("bank_")
+                        && name.ends_with(".s")
+                        && !names.contains(&entry.path())
+                });
+            if let Some(entry) = stale {
+                return Err(format!(
+                    "{}: holds {}, which this ROM has no bank for; remove it or give another directory",
+                    output.display(),
+                    entry.file_name().to_string_lossy()
+                ));
+            }
             std::fs::create_dir_all(output)
                 .map_err(|e| format!("{}: cannot create: {e}", output.display()))?;
             for (name, source) in names.iter().zip(rom.sources()) {
@@ -377,10 +397,11 @@ fn run(args: Args) -> Result<(), String> {
             }
             Ok(())
         }
-        Subject::Rom(rom) => write_output(
-            output,
-            listing(&rom.disassemble(), &[], args.raw).as_bytes(),
-        ),
+        Subject::Rom(rom) => {
+            let lines = rom.disassemble();
+            let unplaced = rom.unplaced_labels(&lines);
+            write_output(output, listing(&lines, &unplaced, args.raw).as_bytes())
+        }
         Subject::Image(image) if args.source => write_output(output, image.source().as_bytes()),
         Subject::Image(image) => {
             let lines = image.disassemble();
@@ -490,10 +511,12 @@ fn configure(target: &mut dyn Target, args: &Args, cpu: Cpu) -> Result<(), Strin
     }
     for table in found.tables.iter().take(MAX_NOTES) {
         report(format_args!(
-            "note: --table {}-{}{} (from {})",
+            "note: --table {}-{}{}{}{} (from {})",
             address(table.start),
             address(table.end),
             if table.long { ":long" } else { "" },
+            if table.widths.a16 { ":a16" } else { "" },
+            if table.widths.x16 { ":i16" } else { "" },
             address(table.from)
         ));
     }
