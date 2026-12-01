@@ -27,13 +27,16 @@ pub fn report(message: impl std::fmt::Display) {
 
 /// Write `data` to `path`, or to stdout for `-`, so that a run that fails
 /// leaves an existing file as it was: a regular file, or a name with no
-/// file yet, is written under a temporary name in the same directory and
-/// then renamed into place. Anything else (a device such as `/dev/null`)
-/// is written directly. A closed pipe on stdout is not an error: the
-/// reader stopped on purpose (`| head`).
+/// file yet, is written under a new temporary name in the same directory
+/// and then renamed into place, with the permissions of the file it
+/// replaces. A symbolic link is followed, so the file it names is the one
+/// replaced. A file with more than one name, a device (`/dev/null`) and a
+/// name under `/dev` or `/proc` are written directly. A closed pipe on
+/// stdout is not an error: the reader stopped on purpose (`| head`).
 pub fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::ErrorKind;
     let shown = || format!("'{}'", path.display());
+    let fail = |e: std::io::Error| format!("cannot write {}: {e}", shown());
     if is_dash(path) {
         let mut stdout = std::io::stdout().lock();
         return match stdout.write_all(data).and_then(|()| stdout.flush()) {
@@ -41,24 +44,66 @@ pub fn write_output(path: &Path, data: &[u8]) -> Result<(), String> {
             other => other.map_err(|e| format!("cannot write to stdout: {e}")),
         };
     }
-    let replaceable = match fs::metadata(path) {
-        Ok(meta) => meta.is_file(),
-        Err(e) => e.kind() == ErrorKind::NotFound,
-    };
-    if !replaceable {
-        return fs::write(path, data).map_err(|e| format!("cannot write {}: {e}", shown()));
+    let direct = |target: &Path| fs::write(target, data).map_err(fail);
+    if path.starts_with("/dev") || path.starts_with("/proc") {
+        return direct(path);
     }
-    let name = path
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(target) => target,
+            // A link to nothing yet: writing through it creates the file.
+            Err(_) => return direct(path),
+        },
+        _ => path.to_path_buf(),
+    };
+    let existing = match fs::metadata(&target) {
+        Ok(meta) if meta.is_file() => Some(meta),
+        Ok(_) => return direct(&target),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(fail(e)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if existing.as_ref().is_some_and(|meta| meta.nlink() > 1) {
+            return direct(&target);
+        }
+    }
+    let name = target
         .file_name()
         .ok_or_else(|| format!("cannot write {}: not a file name", shown()))?;
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", std::process::id()));
-    let temp = path.with_file_name(temp_name);
-    let written = fs::write(&temp, data).and_then(|()| fs::rename(&temp, path));
+    // A new name each time: whatever already lies there, a link planted
+    // by someone else among them, is never opened.
+    let (temp, mut file) = (0..100)
+        .find_map(|n| {
+            let mut temp_name = std::ffi::OsString::from(".");
+            temp_name.push(name);
+            temp_name.push(format!(".{}.{n}.tmp", std::process::id()));
+            let temp = target.with_file_name(temp_name);
+            let opened = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp);
+            match opened {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                opened => Some(opened.map(|file| (temp, file))),
+            }
+        })
+        .ok_or_else(|| format!("cannot write {}: no free temporary name", shown()))?
+        .map_err(fail)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| match &existing {
+            Some(meta) => fs::set_permissions(&temp, meta.permissions()),
+            None => Ok(()),
+        })
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temp, &target)
+        });
     written.map_err(|e| {
         let _ = fs::remove_file(&temp);
-        format!("cannot write {}: {e}", shown())
+        fail(e)
     })
 }
 

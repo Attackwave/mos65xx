@@ -11,8 +11,9 @@ use std::fmt;
 pub const MAX_MESSAGE_CHARS: usize = 400;
 
 /// `text` as it can be shown on one line of a terminal: control
-/// characters and the Unicode line and paragraph separators escaped, and
-/// cut after `max` characters with `…` marking the cut.
+/// characters, the Unicode line and paragraph separators and the marks
+/// that change the direction of text escaped, and cut after `max`
+/// characters with `…` marking the cut.
 pub fn printable(text: &str, max: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max * 2));
     for (count, c) in text.chars().enumerate() {
@@ -20,7 +21,18 @@ pub fn printable(text: &str, max: usize) -> String {
             out.push('…');
             break;
         }
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -100,5 +112,10 @@ mod tests {
         assert!(long.message.ends_with('…'));
         assert_eq!(printable("ab", 2), "ab");
         assert_eq!(printable("abc", 2), "ab…");
+        // Marks that reverse the text around them are escaped too.
+        assert_eq!(
+            printable("a\u{202E}b\u{2066}c", 10),
+            "a\\u{202e}b\\u{2066}c"
+        );
     }
 }

@@ -69,7 +69,7 @@ mos65xx-asm -o - - < hello.s        # binary image on stdout
 | `--Werror` | Treat warnings as errors; no output is written. The only warnings come from `.warn` |
 | `--no-file-access` | Refuse `.include` and `.incbin`, for assembling a source from an untrusted origin |
 
-The assembler refuses to write its output or its symbol table over the source file, over a file the source reads with `.include` or `.incbin`, or over a file redirected into stdin. That matters most for the default output name: a source called `game.bin` would otherwise be replaced by its own image. Any other existing file is replaced without asking. Both files are written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was.
+The assembler refuses to write its output or its symbol table over the source file, over a file the source reads with `.include` or `.incbin`, or over a file redirected into stdin. That matters most for the default output name: a source called `game.bin` would otherwise be replaced by its own image. Any other existing file is replaced without asking. Both files are written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was. It keeps the permissions of the file it replaces; a symbolic link keeps pointing where it did and that file is replaced; a file with a second hard link, and a device or a name under `/dev`, is written in place.
 
 `.include` and `.incbin` read any regular file the process can read, and an included file's lines can appear in diagnostics. Use `--no-file-access` for a source you do not trust.
 
@@ -87,7 +87,7 @@ The summary line counts the bytes of the program, not of the file: `Assembled N 
 
 ### Diagnostics
 
-Diagnostics go to stderr, one per line, as `file:line: error: message`. A message quotes at most 400 characters, and control characters in it are escaped, so source text cannot reach the terminal unchanged. A diagnostic raised while a macro is being expanded carries the line of the call and ends in ``(in macro `name`)``. After the diagnostics comes a summary, and the exit code is 1:
+Diagnostics go to stderr, one per line, as `file:line: error: message`. A message quotes at most 400 characters, and control characters and marks that change the direction of text are escaped, so source text cannot reach the terminal unchanged. A diagnostic raised while a macro is being expanded carries the line of the call and ends in ``(in macro `name`)``. After the diagnostics comes a summary, and the exit code is 1:
 
 ```
 error: hello.s: 2 error(s), 1 warning(s), no output written
@@ -294,7 +294,7 @@ The input is read as raw bytes, from a file or stdin (`-`). An empty input is an
 
 Note the `-o again.bin` in the last line: without it the assembler would name its output `program.bin` and replace the original image.
 
-`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. An output that names the image or a symbol file the run reads is refused, a file redirected into stdin included. The output is written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was. Stdin (`-`) can stand for one input only.
+`-o FILE` writes the listing or the source to a file instead of stdout, byte for byte and independent of how a shell encodes redirected output. An output that names the image or a symbol file the run reads is refused, a file redirected into stdin included. The output is written under a temporary name and renamed into place, so a run that fails leaves an existing file as it was. It keeps the permissions of the file it replaces; a symbolic link keeps pointing where it did and that file is replaced; a file with a second hard link, and a device or a name under `/dev`, is written in place. Stdin (`-`) can stand for one input only.
 
 ### Options
 
