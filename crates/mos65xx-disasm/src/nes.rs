@@ -66,6 +66,142 @@ impl Board {
     pub const KNOWN: &'static str = "0-4, 7, 11, 34, 66, 71, 79, 87, 94, 118, 119, 185";
 }
 
+/// How a program switches PRG banks: which writes do it, and the bank
+/// they select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    /// A write to an address `a` with `a & decode == matches` selects
+    /// bank `value >> shift & mask`.
+    Latch {
+        decode: u16,
+        matches: u16,
+        shift: u8,
+        mask: u8,
+    },
+    /// MMC1: five writes of one bit each to `$8000`–`$FFFF`; the fifth,
+    /// if to `$E000`–`$FFFF`, selects the bank at `$8000` with the low
+    /// four bits. A write with bit 7 set starts over.
+    Serial,
+    /// MMC3: a write to an even address in `$8000`–`$9FFF` selects a
+    /// register, one to an odd address sets it; registers 6 and 7 hold
+    /// the banks at `$8000` and `$A000`.
+    Select,
+}
+
+/// What a board remembers between writes along one path: how many bits
+/// MMC1 has shifted in and which, or the register MMC3 has selected.
+/// Where a path starts, MMC1 has shifted in nothing and the register is
+/// unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Latch {
+    count: Option<u8>,
+    bits: Option<u8>,
+}
+
+impl Default for Latch {
+    fn default() -> Self {
+        Latch {
+            count: Some(0),
+            bits: None,
+        }
+    }
+}
+
+impl Latch {
+    /// Forget what the path cannot be sure of past a conditional branch,
+    /// whose paths may have looped: everything but an empty MMC1 shift
+    /// register. True if bits were shifted in, so that the writes of a
+    /// loop may have selected some bank.
+    pub fn branch(&mut self) -> bool {
+        let cut = self.count != Some(0);
+        *self = Latch {
+            count: self.count.filter(|&c| c == 0),
+            bits: None,
+        };
+        cut
+    }
+}
+
+impl Switch {
+    /// How the board of iNES mapper `mapper` switches PRG banks; None for
+    /// boards that do not.
+    pub fn of_mapper(mapper: u16) -> Option<Switch> {
+        let latch = |decode, matches, shift, mask| Switch::Latch {
+            decode,
+            matches,
+            shift,
+            mask,
+        };
+        Some(match mapper {
+            1 => Switch::Serial,
+            4 | 118 | 119 => Switch::Select,
+            2 | 34 => latch(0x8000, 0x8000, 0, 0xFF),
+            7 => latch(0x8000, 0x8000, 0, 0x07),
+            11 => latch(0x8000, 0x8000, 0, 0x03),
+            66 => latch(0x8000, 0x8000, 4, 0x03),
+            71 => latch(0xC000, 0xC000, 0, 0xFF),
+            79 => latch(0xE100, 0x4100, 3, 0x01),
+            94 => latch(0x8000, 0x8000, 2, 0x07),
+            _ => return None,
+        })
+    }
+
+    /// A write of `value` (None if unknown) to `addr`, with the board in
+    /// `latch`: None if it selects no PRG bank, else the bank it selects,
+    /// None if unknown. `rmw` tells a read-modify-write instruction,
+    /// which writes twice: MMC1 takes the first, the unchanged byte, and
+    /// programs use it to start over.
+    pub fn write(
+        self,
+        latch: &mut Latch,
+        addr: u16,
+        value: Option<u8>,
+        rmw: bool,
+    ) -> Option<Option<u8>> {
+        match self {
+            Switch::Latch {
+                decode,
+                matches,
+                shift,
+                mask,
+            } => (addr & decode == matches)
+                .then(|| value.filter(|_| !rmw).map(|v| v >> shift & mask)),
+            Switch::Serial if addr < 0x8000 => None,
+            Switch::Serial if rmw || value.is_some_and(|v| v & 0x80 != 0) => {
+                *latch = Latch::default();
+                None
+            }
+            // Past a cut sequence, any fifth write may be this one.
+            Switch::Serial if latch.count.is_none() => (addr >= 0xE000).then_some(None),
+            Switch::Serial => {
+                let count = latch.count.unwrap_or(0);
+                let so_far = if count == 0 { Some(0) } else { latch.bits };
+                let bits = so_far.zip(value).map(|(b, v)| b | (v & 1) << count);
+                if count < 4 {
+                    *latch = Latch {
+                        count: Some(count + 1),
+                        bits,
+                    };
+                    return None;
+                }
+                *latch = Latch::default();
+                (addr >= 0xE000).then_some(bits.map(|b| b & 0x0F))
+            }
+            Switch::Select if !(0x8000..0xA000).contains(&addr) => None,
+            Switch::Select if addr & 1 == 0 => {
+                latch.bits = value.filter(|_| !rmw);
+                None
+            }
+            // An unknown register may be one of the PRG banks.
+            Switch::Select => match latch.bits.map(|r| r & 7) {
+                Some(6 | 7) => Some(value.filter(|_| !rmw)),
+                Some(_) => None,
+                None => Some(None),
+            },
+        }
+    }
+}
+
 /// What the header of a file says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -217,5 +353,106 @@ mod tests {
         let parsed = Header::parse(&file(h, 16, false)).unwrap();
         assert!(!parsed.nes2 && parsed.archaic);
         assert_eq!((parsed.mapper, parsed.prg.len()), (1, 16 * PRG_UNIT));
+    }
+
+    #[test]
+    fn writes_select_banks() {
+        let write = |switch: Switch, latch: &mut Latch, writes: &[(u16, Option<u8>)]| {
+            writes
+                .iter()
+                .map(|&(addr, value)| switch.write(latch, addr, value, false))
+                .collect::<Vec<_>>()
+        };
+        // GxROM: bits 4-5 anywhere in $8000-$FFFF; nothing below.
+        let gxrom = Switch::of_mapper(66).unwrap();
+        let mut latch = Latch::default();
+        assert_eq!(
+            write(
+                gxrom,
+                &mut latch,
+                &[(0xFFF0, Some(0x31)), (0x6000, Some(0x31)), (0x8000, None)]
+            ),
+            [Some(Some(3)), None, Some(None)]
+        );
+        // NINA-03/06: $4100 with A8 set, not $4000.
+        let nina = Switch::of_mapper(79).unwrap();
+        assert_eq!(
+            nina.write(&mut latch, 0x5100, Some(8), false),
+            Some(Some(1))
+        );
+        assert_eq!(nina.write(&mut latch, 0x4000, Some(8), false), None);
+        // A read-modify-write leaves a latch unknown.
+        assert_eq!(
+            gxrom.write(&mut latch, 0x8000, Some(0x10), true),
+            Some(None)
+        );
+        // MMC1: five bits, low first; the fifth to $E000 selects the bank.
+        let mmc1 = Switch::of_mapper(1).unwrap();
+        let mut latch = Latch::default();
+        let bits = |value: u8, last: u16| -> Vec<(u16, Option<u8>)> {
+            (0..5)
+                .map(|i| (if i == 4 { last } else { 0xE000 }, Some(value >> i)))
+                .collect()
+        };
+        assert_eq!(
+            write(mmc1, &mut latch, &bits(0x0B, 0xE000))[4],
+            Some(Some(0x0B))
+        );
+        // To $A000 it sets a CHR bank.
+        assert_eq!(write(mmc1, &mut latch, &bits(0x0B, 0xA000))[4], None);
+        // Bit 7 starts over, as does a read-modify-write.
+        write(mmc1, &mut latch, &bits(0x01, 0xE000)[..2]);
+        assert_eq!(write(mmc1, &mut latch, &[(0x8000, Some(0x80))]), [None]);
+        assert_eq!(
+            write(mmc1, &mut latch, &bits(0x05, 0xE000))[4],
+            Some(Some(5))
+        );
+        write(mmc1, &mut latch, &bits(0x01, 0xE000)[..3]);
+        assert_eq!(mmc1.write(&mut latch, 0x8000, None, true), None);
+        assert_eq!(
+            write(mmc1, &mut latch, &bits(0x06, 0xE000))[4],
+            Some(Some(6))
+        );
+        // One unknown bit makes the bank unknown.
+        let mut some = bits(0x06, 0xE000);
+        some[2].1 = None;
+        assert_eq!(write(mmc1, &mut latch, &some)[4], Some(None));
+        // A branch between the writes cuts the sequence: from then on, any
+        // write to $E000 may select some bank.
+        write(mmc1, &mut latch, &bits(0x01, 0xE000)[..1]);
+        assert!(latch.branch());
+        assert_eq!(write(mmc1, &mut latch, &[(0xA000, Some(0)); 5]), [None; 5]);
+        assert_eq!(write(mmc1, &mut latch, &[(0xE000, Some(0))]), [Some(None)]);
+        // Past a branch with no bits shifted in, nothing is lost.
+        let mut latch = Latch::default();
+        assert!(!latch.branch());
+        assert_eq!(
+            write(mmc1, &mut latch, &bits(0x03, 0xFFFF))[4],
+            Some(Some(3))
+        );
+        // MMC3: registers 6 and 7 are PRG banks, 0-5 CHR banks; an unknown
+        // register may be either, until a branch forgets it.
+        let mmc3 = Switch::of_mapper(4).unwrap();
+        let mut latch = Latch::default();
+        assert_eq!(
+            write(
+                mmc3,
+                &mut latch,
+                &[(0x8001, Some(9)), (0x8000, Some(0x46)), (0x8001, Some(9))]
+            ),
+            [Some(None), None, Some(Some(9))]
+        );
+        assert_eq!(
+            write(
+                mmc3,
+                &mut latch,
+                &[(0x8000, Some(2)), (0x8001, Some(9)), (0xA001, Some(9))]
+            ),
+            [None, None, None]
+        );
+        write(mmc3, &mut latch, &[(0x8000, Some(7))]);
+        assert!(!latch.branch());
+        assert_eq!(write(mmc3, &mut latch, &[(0x8001, Some(1))]), [Some(None)]);
+        assert_eq!(Switch::of_mapper(0), None);
     }
 }

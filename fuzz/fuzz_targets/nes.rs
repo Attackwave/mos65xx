@@ -5,7 +5,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use mos65xx_core::Cpu;
-use mos65xx_disasm::nes::Header;
+use mos65xx_disasm::nes::{Header, Switch};
 use mos65xx_disasm::rom::Rom;
 
 fuzz_target!(|data: &[u8]| {
@@ -23,6 +23,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut rom) = Rom::nes(prg, board, cpu) else {
         return;
     };
+    if let Some(switch) = Switch::of_mapper(header.mapper).filter(|_| selector & 0x20 != 0) {
+        rom.switch_banks(switch);
+    }
     if selector & 0x80 != 0 {
         rom.trace_vectors();
         if selector & 0x10 != 0 {

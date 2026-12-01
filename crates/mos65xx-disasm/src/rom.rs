@@ -20,9 +20,10 @@ use mos65xx_core::Cpu;
 use mos65xx_core::opcodes::Widths;
 
 use crate::disassembler::{
-    DisassembledLine, Disassembler, Error, Findings, Hints, Segment, Warning, trace, vector_targets,
+    Banking, DisassembledLine, Disassembler, Error, Findings, Hints, Segment, Warning, trace,
+    vector_targets,
 };
-use crate::nes::Board;
+use crate::nes::{Board, Switch};
 
 /// The largest ROM: what both mappings place without extension chips.
 pub const MAX_ROM_BYTES: usize = 4 << 20;
@@ -240,8 +241,9 @@ impl Rom {
     /// at `$07C000`. An address without a bank byte is one of the first
     /// piece or of a fixed one.
     ///
-    /// Tracing does not follow bank switches: a path from a fixed bank
-    /// into the switched window ends there.
+    /// A path from a fixed bank into a switched window ends there, unless
+    /// tracing follows the writes that switch banks; see
+    /// [`Rom::switch_banks`].
     pub fn nes(prg: &[u8], board: Board, cpu: Cpu) -> Result<Self, Error> {
         if prg.is_empty() || prg.len() > MAX_ROM_BYTES {
             return Err(Error::RomSize(prg.len()));
@@ -303,6 +305,29 @@ impl Rom {
             traced: false,
             hints: Hints::default(),
         })
+    }
+
+    /// Follow the bank switches of `switch` while tracing an NES ROM: a
+    /// path that writes a known bank number goes on in that bank, one
+    /// that writes an unknown one reaches only the fixed banks from there
+    /// (or keeps its bank, on a board without any). A call goes on in
+    /// the bank its routine selects, if a few instructions from its start
+    /// tell. Constants loaded into the registers are followed for this.
+    ///
+    /// The path that reaches an instruction first decides its bank, as it
+    /// decides everything else; a routine in a fixed bank that calls into
+    /// the switched one does so in the bank of its first caller. MMC3
+    /// gives code two switched windows, a path knows one: the last one
+    /// set. No effect on an SNES ROM.
+    pub fn switch_banks(&mut self, switch: Switch) {
+        if let Map::Nes(windows) = &self.map {
+            let fixed = windows.iter().any(|w| w.fixed);
+            self.hints.banking = Some(Banking {
+                switch,
+                banks: windows.len() as u32,
+                unknown: fixed.then(|| windows.len() as u32 - 1),
+            });
+        }
     }
 
     /// The bank byte the addresses of piece `index` carry beyond those it
@@ -717,6 +742,44 @@ mod tests {
                 end: 0x02_C000
             })
         );
+    }
+
+    #[test]
+    fn tracing_follows_bank_switches() {
+        // UxROM of four 16K banks, the last fixed at $C000, where reset
+        // switches to bank 1 with a store and to bank 2 through a routine,
+        // calling $8000 after each. A bank number counted down in a loop
+        // is not known past it: the call to $8010 then ends.
+        let mut prg = vec![0u8; 0x1_0000];
+        #[rustfmt::skip]
+        let reset = [
+            0xA9, 0x01, 0x8D, 0x00, 0x80, 0x20, 0x00, 0x80, // lda #1; sta $8000; jsr $8000
+            0xA9, 0x02, 0x20, 0x30, 0xC0, 0x20, 0x00, 0x80, // lda #2; jsr $c030; jsr $8000
+            0xA2, 0x03, 0xCA, 0xD0, 0xFD, 0x8E, 0x00, 0x80, // ldx #3; dex; bne; stx $8000
+            0x20, 0x10, 0x80, 0x4C, 0x1B, 0xC0,             // jsr $8010; jmp *
+        ];
+        prg[0xC000..0xC000 + reset.len()].copy_from_slice(&reset);
+        prg[0xC030..0xC034].copy_from_slice(&[0x8D, 0xF0, 0xFF, 0x60]); // sta $fff0; rts
+        prg[0x4000] = 0x60; // bank 1: rts
+        prg[0x8000..0x8002].copy_from_slice(&[0xEA, 0x60]); // bank 2: nop; rts
+        for bank in 0..3 {
+            prg[bank * 0x4000 + 0x10] = 0x60;
+        }
+        prg[0xFFFC..0xFFFE].copy_from_slice(&[0x00, 0xC0]);
+        let code = |r: &Rom| -> Vec<(u32, String)> {
+            r.disassemble()
+                .into_iter()
+                .filter(|l| l.address < 0x03_0000 && !l.text.starts_with('.'))
+                .map(|l| (l.address, l.text))
+                .collect()
+        };
+        let mut r = Rom::nes(&prg, Board::Last16, Cpu::M6502).unwrap();
+        r.trace_vectors();
+        assert!(code(&r).is_empty());
+        r.switch_banks(Switch::of_mapper(2).unwrap());
+        let reached = [(0x01_8000, "rts"), (0x02_8000, "nop"), (0x02_8001, "rts")];
+        assert_eq!(code(&r), reached.map(|(a, t)| (a, t.to_string())));
+        assert!(r.warnings().is_empty());
     }
 
     #[test]
