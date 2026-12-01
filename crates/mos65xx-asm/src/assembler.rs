@@ -159,7 +159,10 @@ impl Assembler {
         // Binary files by their name as written: a `.incbin` in a repeat
         // reads its file once, so an empty file cannot cost a million
         // reads.
-        let mut binaries: HashMap<&str, Result<Vec<u8>, String>> = HashMap::new();
+        // Keyed by the file, so that every spelling of it reads it once;
+        // each spelling is resolved once, since `.incbin` may repeat.
+        let mut binaries: HashMap<PathBuf, Result<Vec<u8>, String>> = HashMap::new();
+        let mut spellings: HashMap<&str, (PathBuf, PathBuf)> = HashMap::new();
 
         // Equates are defined at parse time; labels settle in pass 1.
         let mut symbols: HashMap<String, i64> = equ;
@@ -266,11 +269,18 @@ impl Assembler {
                     }
                 },
                 StmtKind::IncBin(path) => {
-                    let read = binaries.entry(path.as_str()).or_insert_with(|| {
-                        let p = resolve_bin_path(path, &self.source_root);
+                    let (p, key) = spellings
+                        .entry(path.as_str())
+                        .or_insert_with(|| {
+                            let p = resolve_bin_path(path, &self.source_root);
+                            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                            (p, key)
+                        })
+                        .clone();
+                    let read = binaries.entry(key.clone()).or_insert_with(|| {
                         let bytes = read_bounded(&p, self.file_access)
                             .map_err(|e| format!(".incbin `{}`: {e}", p.display()))?;
-                        files_read.push(std::fs::canonicalize(&p).unwrap_or(p));
+                        files_read.push(key);
                         Ok(bytes)
                     });
                     match read {

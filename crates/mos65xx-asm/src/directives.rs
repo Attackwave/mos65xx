@@ -207,9 +207,10 @@ struct Ctx<'a> {
     file_access: bool,
     macros: HashMap<String, Macro>,
     equ: HashMap<String, i64>,
-    /// Lines of the files included so far, by including file and name as
-    /// written, so that an include in a loop reads its file once.
-    includes: HashMap<PathBuf, Include>,
+    /// Lines of the files included so far, by the path that identifies
+    /// the file and the directory it was found in, so that an include in
+    /// a loop reads its file once.
+    includes: HashMap<(PathBuf, PathBuf), Include>,
     /// Where an include, by including file and name as written, was found:
     /// the path to read and the path that identifies the file. Searching
     /// costs system calls, which an include in a loop must not repeat.
@@ -736,14 +737,24 @@ fn handle_include(line: &Line, ctx: &mut Ctx, stmts: &mut Vec<Stmt>) {
         return;
     };
     ctx.found.insert(spelled, (path.clone(), key.clone()));
-    // The cache is keyed by the file, not by how it was spelled, so that
-    // `x.inc`, `./x.inc` and `././x.inc` read it once.
-    let include = match ctx.includes.get(&key) {
+    // The cache is keyed by the file and the directory it was found in,
+    // not by how it was spelled: `x.inc`, `./x.inc` and `././x.inc` read
+    // it once, while the same file reached through links in two
+    // directories finds its own includes next to each.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let cached = (key, dir);
+    let include = match ctx.includes.get(&cached) {
         Some(include) => include.clone(),
         None => match load_include(&path, ctx.bytes_left()) {
             Ok(include) => {
-                ctx.read.push(key.clone());
-                ctx.includes.insert(key, include.clone());
+                if !ctx.read.contains(&cached.0) {
+                    ctx.read.push(cached.0.clone());
+                }
+                ctx.includes.insert(cached, include.clone());
                 include
             }
             Err(e) => {
@@ -1022,8 +1033,16 @@ fn substitute(
             i = run(i + 1, &ident);
         } else if b.is_ascii_alphabetic() || b == b'_' {
             i = run(i + 1, &ident);
+            // `z:` and `f:` after something on the line are size prefixes
+            // of an operand (`lda f:$1234`), not parameters; at the start
+            // of a line, `f:` is a label.
+            let line_start = body[..start].rfind('\n').map_or(0, |n| n + 1);
+            let prefix = matches!(&body[start..i], "z" | "Z" | "f" | "F")
+                && bytes.get(i) == Some(&b':')
+                && !body[line_start..start].trim().is_empty();
             replacement = params
                 .get(&body[start..i])
+                .filter(|_| !prefix)
                 .map(|position| args.get(*position).copied().unwrap_or(""));
         } else {
             // Any other character, whatever its encoded length.
@@ -1458,6 +1477,11 @@ main:
             ["here:", "lda #1"]
         );
         assert_eq!(expand("p", "caf\u{e9} p", "1"), ["caf\u{e9} 1"]);
+        // A size prefix in an operand stays one; at the start of a line
+        // the same letters name a label.
+        assert_eq!(expand("f", "lda f:f", "7"), ["lda f:7"]);
+        assert_eq!(expand("z", "lda z:$12+z", "7"), ["lda z:$12+7"]);
+        assert_eq!(expand("f", "f: nop", "here"), ["here:", "nop"]);
     }
 
     #[test]
