@@ -89,13 +89,14 @@ pub enum Switch {
 }
 
 /// What a board remembers between writes along one path: how many bits
-/// MMC1 has shifted in and which, or the register MMC3 has selected.
-/// Where a path starts, MMC1 has shifted in nothing and the register is
-/// unknown.
+/// MMC1 has shifted in and which, or the register MMC3 has selected, and
+/// the banks MMC3 has at `$8000` and `$A000`. Where a path starts, MMC1
+/// has shifted in nothing and the rest is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Latch {
     count: Option<u8>,
     bits: Option<u8>,
+    prg: [Option<u8>; 2],
 }
 
 impl Default for Latch {
@@ -103,6 +104,7 @@ impl Default for Latch {
         Latch {
             count: Some(0),
             bits: None,
+            prg: [None; 2],
         }
     }
 }
@@ -117,8 +119,23 @@ impl Latch {
         *self = Latch {
             count: self.count.filter(|&c| c == 0),
             bits: None,
+            prg: self.prg,
         };
         cut
+    }
+
+    /// Forget the MMC3 banks, past a call that may switch them.
+    pub fn forget_banks(&mut self) {
+        self.prg = [None; 2];
+    }
+
+    /// The bank MMC3 has at `addr`, if one of its two switched windows
+    /// and known.
+    pub fn bank_at(&self, addr: u16) -> Option<u8> {
+        (0x8000..0xC000)
+            .contains(&addr)
+            .then(|| self.prg[usize::from(addr >= 0xA000)])
+            .flatten()
     }
 }
 
@@ -181,6 +198,7 @@ impl Switch {
                     *latch = Latch {
                         count: Some(count + 1),
                         bits,
+                        ..*latch
                     };
                     return None;
                 }
@@ -194,9 +212,16 @@ impl Switch {
             }
             // An unknown register may be one of the PRG banks.
             Switch::Select => match latch.bits.map(|r| r & 7) {
-                Some(6 | 7) => Some(value.filter(|_| !rmw)),
+                Some(r @ (6 | 7)) => {
+                    let bank = value.filter(|_| !rmw);
+                    latch.prg[usize::from(r - 6)] = bank;
+                    Some(bank)
+                }
                 Some(_) => None,
-                None => Some(None),
+                None => {
+                    latch.prg = [None; 2];
+                    Some(None)
+                }
             },
         }
     }
@@ -450,9 +475,15 @@ mod tests {
             ),
             [None, None, None]
         );
-        write(mmc3, &mut latch, &[(0x8000, Some(7))]);
+        // Each of the two windows keeps its bank, past a branch too; a
+        // write to an unknown register forgets both.
+        write(mmc3, &mut latch, &[(0x8000, Some(7)), (0x8001, Some(4))]);
+        let banks = |latch: &Latch| [0x8000, 0xBFFF, 0xC000].map(|a| latch.bank_at(a));
+        assert_eq!(banks(&latch), [Some(9), Some(4), None]);
         assert!(!latch.branch());
+        assert_eq!(banks(&latch), [Some(9), Some(4), None]);
         assert_eq!(write(mmc3, &mut latch, &[(0x8001, Some(1))]), [Some(None)]);
+        assert_eq!(banks(&latch), [None; 3]);
         assert_eq!(Switch::of_mapper(0), None);
     }
 }

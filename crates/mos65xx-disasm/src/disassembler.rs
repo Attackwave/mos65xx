@@ -805,8 +805,21 @@ impl Banking {
         self.switch.write(latch, addr, value, rmw)
     }
 
-    /// `addr` in the bank `selected`.
-    fn rebank(self, selected: Option<u8>, addr: u32) -> u32 {
+    /// `addr` in the bank `selected`, with the board in `latch`. MMC3 has
+    /// two switched windows: an address in one of them goes to the bank
+    /// known there, and keeps its bank if that is unknown.
+    fn rebank(self, selected: Option<u8>, addr: u32, latch: &Latch) -> u32 {
+        let low = addr as u16;
+        let selected = match latch.bank_at(low) {
+            Some(own) if selected.is_some() => Some(own),
+            None if selected.is_some()
+                && self.switch == Switch::Select
+                && (0x8000..0xC000).contains(&low) =>
+            {
+                return addr;
+            }
+            _ => selected,
+        };
         let bank = match (selected, self.unknown) {
             (Some(n), _) => u32::from(n) % self.banks,
             (None, Some(unknown)) => unknown,
@@ -817,12 +830,14 @@ impl Banking {
 }
 
 /// What a path knows of the 8-bit registers: constants loaded and moved
-/// around, and what the board remembers between writes.
+/// around, the last constant stored to RAM, and what the board remembers
+/// between writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Values {
     a: Option<u8>,
     x: Option<u8>,
     y: Option<u8>,
+    ram: Option<(u16, u8)>,
     latch: Latch,
 }
 
@@ -830,7 +845,15 @@ impl Values {
     /// The values after `d`. An instruction not known to keep a
     /// register, a call among them, makes all unknown.
     fn after(self, d: &Decoded) -> Self {
-        let imm = (d.mode == Mode::Immediate).then(|| d.bytes[1]);
+        // RAM repeats every $0800 bytes up to $2000.
+        let direct = matches!(d.mode, Mode::Zeropage | Mode::Absolute)
+            .then(|| operand(d) as u16)
+            .map(|addr| if addr < 0x2000 { addr & 0x07FF } else { addr });
+        let held = self
+            .ram
+            .filter(|&(addr, _)| direct == Some(addr))
+            .map(|(_, value)| value);
+        let imm = (d.mode == Mode::Immediate).then(|| d.bytes[1]).or(held);
         let acc = d.mode == Mode::Accumulator;
         let step = |v: Option<u8>, by: i8| v.map(|v| v.wrapping_add_signed(by));
         let with = |f: fn(u8, u8) -> u8| self.a.zip(imm).map(|(a, b)| f(a, b));
@@ -867,6 +890,27 @@ impl Values {
                     ..Values::default()
                 }
             }
+        }
+        let stored = match d.mnemonic {
+            "sta" => Some(self.a),
+            "stx" => Some(self.x),
+            "sty" => Some(self.y),
+            "stz" => Some(Some(0)),
+            "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "rmb" | "smb"
+                if !acc =>
+            {
+                Some(None)
+            }
+            _ => None,
+        };
+        if let Some(value) = stored {
+            // Simplification: one cell of RAM, the last one written; a
+            // write through an index may hit it, so it forgets it.
+            next.ram = match (direct, value) {
+                (Some(addr), Some(value)) if addr < 0x0800 => Some((addr, value)),
+                (Some(addr), _) if self.ram.is_some_and(|(cell, _)| cell != addr) => self.ram,
+                _ => None,
+            };
         }
         next
     }
@@ -1252,9 +1296,15 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             let mut resume = following(&d);
             if let Some(banking) = self.banking {
                 next.values = state.values.after(&d);
-                if let Some(selected) = banking.select(&d, state.values, &mut next.values.latch) {
-                    resume = banking.rebank(selected, resume);
-                    target = target.map(|t| banking.rebank(selected, t));
+                let latch = &mut next.values.latch;
+                if let Some(selected) = banking.select(&d, state.values, latch) {
+                    resume = banking.rebank(selected, resume, latch);
+                    target = target.map(|t| banking.rebank(selected, t, latch));
+                } else if let Some(t) = target
+                    && let Some(own) = latch.bank_at(t as u16)
+                {
+                    // A jump into an MMC3 window goes to the bank there.
+                    target = Some(banking.rebank(Some(own), t, latch));
                 }
             }
             if let Some(callee) = target.filter(|_| is_call(&d))
@@ -1299,11 +1349,15 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             if falls_through {
                 if let Some(callee) = target.filter(|_| call.is_none() && is_call(&d))
                     && let Some(banking) = self.banking
-                    && let Some((values, selected)) = self.through(callee, state.values)
                 {
-                    next.values = values;
-                    if let Some(selected) = selected {
-                        resume = banking.rebank(selected, resume);
+                    match self.through(callee, state.values) {
+                        Some((values, selected)) => {
+                            next.values = values;
+                            if let Some(selected) = selected {
+                                resume = banking.rebank(selected, resume, &next.values.latch);
+                            }
+                        }
+                        None => next.values.latch.forget_banks(),
                     }
                 }
                 match call {
@@ -1533,7 +1587,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             };
             if let Some(bank) = switched {
                 selected = Some(bank);
-                addr = banking.rebank(bank, addr);
+                addr = banking.rebank(bank, addr, &values.latch);
             }
         }
         None
