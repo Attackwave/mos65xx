@@ -71,18 +71,18 @@ dependencies = [
 
 [[package]]
 name = "mos65xx-asm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mos65xx-core",
 ]
 
 [[package]]
 name = "mos65xx-core"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "mos65xx-disasm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mos65xx-core",
 ]
