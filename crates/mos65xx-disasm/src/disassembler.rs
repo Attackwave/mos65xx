@@ -339,6 +339,11 @@ impl Disassembler {
         Ok(())
     }
 
+    /// The name given for `addr`, if any.
+    pub(crate) fn label_at(&self, addr: u32) -> Option<&str> {
+        self.labels.get(&addr).map(String::as_str)
+    }
+
     /// Mark `start..=end` as data: no instruction is decoded there, and in
     /// tracing mode a path that leads there ends with a warning. Parts
     /// outside the image are ignored.
@@ -753,6 +758,9 @@ pub struct Table {
     /// The instruction that leads to it: a `JMP (abs,X)` or `JSR (abs,X)`
     /// through it, or a call to a dispatcher that it follows.
     pub from: u32,
+    /// The register widths its targets are traced with, those of the
+    /// path that found it.
+    pub widths: Widths,
 }
 
 /// What tracing found besides the lines.
@@ -1516,6 +1524,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             end: first + read.len() as u32 - 1,
             long: size == 3,
             from,
+            widths,
         });
         self.claim(&read, targets, widths);
     }
@@ -2297,6 +2306,7 @@ L0809:
             end: 0x8006,
             long: false,
             from: 0x8000,
+            widths: Widths::default(),
         };
         assert_eq!(d.findings().tables, [table]);
 
@@ -2385,7 +2395,8 @@ L0809:
                 start: 0x8004,
                 end: 0x8006,
                 long: true,
-                from: 0x8000
+                from: 0x8000,
+                widths: Widths::default(),
             }]
         );
         assert_eq!(texts(&d)[1..3], [".byte $09,$80,$00,$ff,$ff", "rts"]);

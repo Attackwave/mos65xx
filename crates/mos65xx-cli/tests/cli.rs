@@ -528,6 +528,19 @@ fn auto_follows_the_tables_it_finds() {
     let out = s.run(DISASM, &args);
     ok(&out);
     assert!(!stderr(&out).contains("note:"));
+    // The note names the widths its targets were traced with, so that
+    // giving it as an option decodes them the same: REP #$30 first.
+    let mut wide = vec![0xC2, 0x30, 0x7C, 0x05, 0x80, 0x07, 0x80];
+    wide.extend([0xA9, 0x34, 0x12, 0x60]);
+    s.file("w.bin", wide);
+    let args = ["-c", "65816", "-a", "$8000", "--entry", "$8000", "w.bin"];
+    let out = s.run(DISASM, &[&["--auto"][..], &args].concat());
+    assert!(stderr(&out).contains("note: --table $8005-$8006:a16:i16 (from $8002)\n"));
+    let pinned = s.run(
+        DISASM,
+        &[&args[..], &["--table", "$8005-$8006:a16:i16"]].concat(),
+    );
+    assert_eq!(pinned.stdout, out.stdout);
     // A given dispatcher: its calls are followed by a table.
     s.file("d.bin", [0x20, 0x06, 0x80, 0x07, 0x80, 0x60, 0x60, 0x60]);
     let args = [
@@ -682,6 +695,38 @@ fn an_nes_rom_is_traced_bank_by_bank() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("L8000:\n8000:  jsr $c003\n"), "{text}");
     assert!(text.contains("Lc000:\n02c000:  jmp $8000\n"), "{text}");
+    // A name stands for one address across the banks; one that falls on
+    // no line is defined in the listing.
+    s.file("dup.sym", "$008000 here\n$02c000 here\n");
+    fails_with(
+        &s.run(
+            DISASM,
+            &["--map", "nes", "--symbols", "dup.sym", "game.nes"],
+        ),
+        "the name `here` is used twice",
+    );
+    s.file("mid.sym", "$02c001 mid\n");
+    let args = [
+        "--map",
+        "nes",
+        "--trace",
+        "--symbols",
+        "mid.sym",
+        "game.nes",
+    ];
+    let out = s.run(DISASM, &args);
+    ok(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("mid = $02c001\n"), "{text}");
+    // Banks of another ROM in the directory are not mixed in.
+    s.file("src/bank_07.s", "");
+    fails_with(
+        &s.run(
+            DISASM,
+            &["--map", "nes", "--source", "-o", "src", "game.nes"],
+        ),
+        "holds bank_07.s",
+    );
     fails_with(
         &s.run(DISASM, &["--map", "nes", "-c", "65816", "game.nes"]),
         "runs a 6502",
