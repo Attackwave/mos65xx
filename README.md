@@ -179,7 +179,7 @@ Of the branches of a conditional, the first whose condition holds is assembled, 
         lda #$12
 ```
 
-`rep`, `sep`, `cop` and `wdm` always take one byte. `cop` and `wdm` accept their operand with or without `#`.
+`rep`, `sep`, `cop` and `wdm` always take one byte. `cop`, `wdm` and `brk` accept their signature byte with or without `#`, and `brk` also stands alone; every other immediate needs its `#`, so `rep $30` is an error rather than `rep #$30`.
 
 **Banks.** An address has 24 bits, of which the top eight are the bank. The location counter carries the bank, which only `.org` (or `--origin`) sets. It cannot pass the end of its bank. All bytes of a program lie in one bank, so an image never exceeds 64K. A label has its full 24-bit address as its value.
 
