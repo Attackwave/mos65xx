@@ -41,6 +41,10 @@ pub enum Board {
     /// 16K banks switched in at `$8000`, the last one fixed at `$C000`:
     /// UxROM, and MMC1 in the mode it powers up in.
     Last16,
+    /// MMC1 with more than 256K (SUROM, SXROM): two halves of 256K, each
+    /// laid out as [`Board::Last16`] with its own last bank fixed at
+    /// `$C000`. Bit 4 of a CHR bank register picks the half.
+    Halves16,
     /// 8K banks switched in at `$8000` or `$A000`, the last two fixed at
     /// `$C000` and `$E000`: MMC3 in PRG mode 0.
     Last8,
@@ -90,14 +94,19 @@ pub enum Switch {
 }
 
 /// What a board remembers between writes along one path: how many bits
-/// MMC1 has shifted in and which, or the register MMC3 has selected, and
-/// the banks MMC3 has at `$8000` and `$A000`. Where a path starts, MMC1
-/// has shifted in nothing and the rest is unknown.
+/// MMC1 has shifted in and which, the low bits of its PRG bank and bit 4
+/// of its first CHR bank, or the register MMC3 has selected, and the
+/// banks MMC3 has at `$8000` and `$A000`. Where a path starts, MMC1 has
+/// shifted in nothing and the rest is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Latch {
     count: Option<u8>,
     bits: Option<u8>,
+    /// Which of the bits MMC1 has shifted in are known.
+    known: u8,
     prg: [Option<u8>; 2],
+    low: Option<u8>,
+    pub(crate) half: Option<u8>,
 }
 
 impl Default for Latch {
@@ -105,7 +114,10 @@ impl Default for Latch {
         Latch {
             count: Some(0),
             bits: None,
+            known: 0,
             prg: [None; 2],
+            low: None,
+            half: None,
         }
     }
 }
@@ -120,7 +132,8 @@ impl Latch {
         *self = Latch {
             count: self.count.filter(|&c| c == 0),
             bits: None,
-            prg: self.prg,
+            known: 0,
+            ..*self
         };
         cut
     }
@@ -130,14 +143,33 @@ impl Latch {
     pub fn lost() -> Self {
         Latch {
             count: None,
-            bits: None,
-            prg: [None; 2],
+            ..Latch::default()
         }
     }
 
-    /// Forget the MMC3 banks, past a call that may switch them.
+    /// Forget the banks, past a call that may switch them.
     pub fn forget_banks(&mut self) {
-        self.prg = [None; 2];
+        (self.prg, self.low, self.half) = ([None; 2], None, None);
+    }
+
+    /// On MMC1 with two halves: take what code running in `bank` tells
+    /// where nothing is known, its half, and with `switched` (it runs at
+    /// `$8000`) its low bits.
+    pub fn seed(&mut self, bank: u8, switched: bool) {
+        self.half.get_or_insert(bank & 0x10);
+        if switched {
+            self.low.get_or_insert(bank & 0x0F);
+        }
+    }
+
+    /// MMC1 with nothing shifted in.
+    fn restart(&mut self) {
+        (self.count, self.bits, self.known) = (Some(0), None, 0);
+    }
+
+    /// On MMC1 with two halves, the bank at `$8000`, if known.
+    pub fn bank(&self) -> Option<u8> {
+        self.half.zip(self.low).map(|(half, low)| half | low)
     }
 
     /// The bank MMC3 has at `addr`, if one of its two switched windows
@@ -196,25 +228,46 @@ impl Switch {
                 .then(|| value.filter(|_| !rmw).map(|v| v >> shift & mask)),
             Switch::Serial if addr < 0x8000 => None,
             Switch::Serial if rmw || value.is_some_and(|v| v & 0x80 != 0) => {
-                *latch = Latch::default();
+                latch.restart();
                 None
             }
             // Past a cut sequence, any fifth write may be this one.
             Switch::Serial if latch.count.is_none() => (addr >= 0xE000).then_some(None),
             Switch::Serial => {
                 let count = latch.count.unwrap_or(0);
-                let so_far = if count == 0 { Some(0) } else { latch.bits };
-                let bits = so_far.zip(value).map(|(b, v)| b | (v & 1) << count);
+                let (known, so_far) = match count {
+                    0 => (0, 0),
+                    _ => (latch.known, latch.bits.unwrap_or(0)),
+                };
+                // Each bit is known on its own: a half needs only bit 4.
+                let (known, bits) = match value {
+                    Some(v) => (known | 1 << count, so_far | (v & 1) << count),
+                    None => (known, so_far),
+                };
                 if count < 4 {
                     *latch = Latch {
                         count: Some(count + 1),
-                        bits,
+                        bits: Some(bits),
+                        known,
                         ..*latch
                     };
                     return None;
                 }
-                *latch = Latch::default();
-                (addr >= 0xE000).then_some(bits.map(|b| b & 0x0F))
+                latch.restart();
+                let part = |mask: u8| (known & mask == mask).then_some(bits & mask);
+                match addr {
+                    0xE000.. => {
+                        latch.low = part(0x0F);
+                        Some(latch.low)
+                    }
+                    // Simplification: only the first CHR register picks
+                    // the half, as in 8K CHR mode.
+                    0xA000..0xC000 => {
+                        latch.half = part(0x10);
+                        None
+                    }
+                    _ => None,
+                }
             }
             Switch::Select if !(0x8000..0xA000).contains(&addr) => None,
             // Bit 6 selects PRG mode 1, which swaps $8000 and $C000; it
@@ -303,9 +356,14 @@ impl Header {
         })
     }
 
-    /// The board the mapper number stands for.
+    /// The board the mapper number stands for, and for MMC1 the PRG size.
     pub fn board(&self) -> Result<Board, Error> {
-        Board::of_mapper(self.mapper).ok_or(Error::Mapper(self.mapper))
+        match Board::of_mapper(self.mapper) {
+            Some(Board::Last16) if self.mapper == 1 && self.prg.len() > 0x4_0000 => {
+                Ok(Board::Halves16)
+            }
+            board => board.ok_or(Error::Mapper(self.mapper)),
+        }
     }
 }
 
@@ -342,6 +400,11 @@ mod tests {
         let parsed = Header::parse(&file(h, 1, false)).unwrap();
         assert!(parsed.archaic);
         assert_eq!(parsed.mapper, 1);
+        // MMC1 beyond 256K switches two halves.
+        assert_eq!(parsed.board(), Ok(Board::Last16));
+        h = *b"NES\x1A\x20\x00\x10\x00\0\0\0\0\0\0\0\0";
+        let parsed = Header::parse(&file(h, 0x20, false)).unwrap();
+        assert_eq!(parsed.board(), Ok(Board::Halves16));
         // NES 2.0: mapper bits 8-11 in byte 8, PRG size bits 8-11 in 9.
         h = *b"NES\x1A\x00\x00\x00\x08\x01\x01\0\0\0\0\0\0";
         let parsed = Header::parse(&file(h, 0x100, false)).unwrap();

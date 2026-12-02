@@ -800,16 +800,44 @@ pub(crate) struct Banking {
     /// The bank byte for a bank that cannot be told, one that reaches
     /// only fixed banks; None to keep the bank byte.
     pub unknown: Option<u32>,
+    /// MMC1 with two halves of 16 banks, picked by bit 4 of the first CHR
+    /// register: an unknown bank leaves the fixed bank of the half the
+    /// path runs in.
+    pub halves: bool,
 }
 
 impl Banking {
     /// The bank `d` selects, if it writes to a bank register, with the
-    /// `values` before it and the board in `latch`.
+    /// `values` before it and the board in `latch`. With two halves, a
+    /// write that picks the half selects as well, and the bank is the
+    /// half and the low bits together.
     fn select(self, d: &Decoded, values: Values, latch: &mut Latch) -> Option<Option<u8>> {
+        if !self.halves {
+            return self.write(d, values, latch);
+        }
+        // The code that runs tells the half, and the low bits if it runs
+        // in the switched window.
+        let bank = (d.addr >> 16) as u8;
+        latch.seed(bank, (0x8000..0xC000).contains(&(d.addr as u16)));
+        let half = latch.half;
+        match self.write(d, values, latch) {
+            None if latch.half == half => None,
+            Some(None) => Some(None),
+            _ => Some(latch.bank()),
+        }
+    }
+
+    /// The bank `d` selects by writing to the register that holds it.
+    fn write(self, d: &Decoded, values: Values, latch: &mut Latch) -> Option<Option<u8>> {
         if matches!(d.mode, Mode::Relative | Mode::BitBranch) && d.mnemonic != "bra" {
             return latch.branch().then_some(None);
         }
         let (addr, value, rmw, sure) = values.written(d)?;
+        // MMC1 takes bit 0 of each write, and starts over on bit 7.
+        let value = match self.switch {
+            Switch::Serial => value.serial(),
+            _ => value.full(),
+        };
         if sure {
             return self.switch.write(latch, addr, value, rmw);
         }
@@ -844,6 +872,8 @@ impl Banking {
         }
         let bank = match (selected, self.unknown) {
             (Some(n), _) => u32::from(n) % self.banks,
+            // The fixed bank of the half the path runs in.
+            (None, Some(_)) if self.halves => addr >> 16 & 0x10 | 0x0F,
             (None, Some(unknown)) => unknown,
             (None, None) => return addr,
         };
@@ -869,19 +899,98 @@ impl Banking {
     }
 }
 
+/// The bits of a byte a path knows: those set in `known`, with their
+/// values in `value`, which is zero where unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Bits {
+    known: u8,
+    value: u8,
+}
+
+impl Bits {
+    fn new(known: u8, value: u8) -> Self {
+        Bits {
+            known,
+            value: value & known,
+        }
+    }
+
+    fn of(byte: Option<u8>) -> Self {
+        byte.map_or(Bits::default(), |b| Bits::new(0xFF, b))
+    }
+
+    fn full(self) -> Option<u8> {
+        (self.known == 0xFF).then_some(self.value)
+    }
+
+    /// The byte as MMC1 reads it, if bit 0 is known. Simplification: an
+    /// unknown bit 7 counts as clear, as an unknown byte does.
+    fn serial(self) -> Option<u8> {
+        (self.known & 1 != 0).then_some(self.value & 0x81)
+    }
+
+    fn and(self, other: Bits) -> Self {
+        let zeros = (self.known & !self.value) | (other.known & !other.value);
+        Bits::new(self.known & other.known | zeros, self.value & other.value)
+    }
+
+    fn or(self, other: Bits) -> Self {
+        let ones = self.value | other.value;
+        Bits::new(self.known & other.known | ones, ones)
+    }
+
+    fn xor(self, other: Bits) -> Self {
+        Bits::new(self.known & other.known, self.value ^ other.value)
+    }
+}
+
 /// What a path knows of the 8-bit registers: constants loaded and moved
-/// around, the last constant stored to RAM, and what the board remembers
-/// between writes.
+/// around, the bits of A that `and`, `ora` and shifts leave known, the
+/// last value stored to RAM, the byte on top of the stack, and what the
+/// board remembers between writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Values {
-    a: Option<u8>,
+    a: Bits,
     x: Option<u8>,
     y: Option<u8>,
-    ram: Option<(u16, u8)>,
+    ram: Option<(u16, Bits)>,
+    /// Simplification: one byte, the last pushed; a pull forgets it, so a
+    /// second pull in a row gives an unknown value.
+    stack: Option<u8>,
     latch: Latch,
 }
 
 impl Values {
+    /// What both `self` and `other` know alike: a byte or bit only where
+    /// they agree, the board only if it is the same.
+    fn join(self, other: Values) -> Values {
+        fn same<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
+            if a == b { a } else { None }
+        }
+        let agree = self.a.known & other.a.known & !(self.a.value ^ other.a.value);
+        Values {
+            a: Bits::new(agree, self.a.value),
+            x: same(self.x, other.x),
+            y: same(self.y, other.y),
+            ram: same(self.ram, other.ram),
+            stack: same(self.stack, other.stack),
+            latch: if self.latch == other.latch {
+                self.latch
+            } else {
+                Latch::lost()
+            },
+        }
+    }
+
+    /// The values a routine starts with when called with `self`: the
+    /// call pushed its return address over the top of the stack.
+    fn called(self) -> Self {
+        Values {
+            stack: None,
+            ..self
+        }
+    }
+
     /// The values after `d`. An instruction not known to keep a
     /// register, a call among them, makes all unknown.
     fn after(self, d: &Decoded) -> Self {
@@ -892,40 +1001,47 @@ impl Values {
         let held = self
             .ram
             .filter(|&(addr, _)| direct == Some(addr))
-            .map(|(_, value)| value);
-        let imm = (d.mode == Mode::Immediate).then(|| d.bytes[1]).or(held);
+            .map_or(Bits::default(), |(_, value)| value);
+        let imm = match d.mode {
+            Mode::Immediate => Bits::of(Some(d.bytes[1])),
+            _ => held,
+        };
         let acc = d.mode == Mode::Accumulator;
         let step = |v: Option<u8>, by: i8| v.map(|v| v.wrapping_add_signed(by));
-        let with = |f: fn(u8, u8) -> u8| self.a.zip(imm).map(|(a, b)| f(a, b));
         let mut next = self;
         match d.mnemonic {
             "lda" => next.a = imm,
-            "ldx" => next.x = imm,
-            "ldy" => next.y = imm,
-            "tax" => next.x = self.a,
-            "tay" => next.y = self.a,
-            "txa" => next.a = self.x,
-            "tya" => next.a = self.y,
+            "ldx" => next.x = imm.full(),
+            "ldy" => next.y = imm.full(),
+            "tax" => next.x = self.a.full(),
+            "tay" => next.y = self.a.full(),
+            "txa" => next.a = Bits::of(self.x),
+            "tya" => next.a = Bits::of(self.y),
             "inx" => next.x = step(self.x, 1),
             "dex" => next.x = step(self.x, -1),
             "iny" => next.y = step(self.y, 1),
             "dey" => next.y = step(self.y, -1),
-            "and" => next.a = with(|a, b| a & b),
-            "ora" => next.a = with(|a, b| a | b),
-            "eor" => next.a = with(|a, b| a ^ b),
-            "lsr" if acc => next.a = self.a.map(|a| a >> 1),
-            "asl" if acc => next.a = self.a.map(|a| a << 1),
-            "inc" if acc => next.a = step(self.a, 1),
-            "dec" if acc => next.a = step(self.a, -1),
+            "and" => next.a = self.a.and(imm),
+            "ora" => next.a = self.a.or(imm),
+            "eor" => next.a = self.a.xor(imm),
+            "lsr" if acc => next.a = Bits::new(self.a.known >> 1 | 0x80, self.a.value >> 1),
+            "asl" if acc => next.a = Bits::new(self.a.known << 1 | 1, self.a.value << 1),
+            "inc" if acc => next.a = Bits::of(step(self.a.full(), 1)),
+            "dec" if acc => next.a = Bits::of(step(self.a.full(), -1)),
             "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "rmb" | "smb"
                 if !acc => {}
+            "pha" => next.stack = self.a.full(),
+            "phx" => next.stack = self.x,
+            "phy" => next.stack = self.y,
+            "pla" => (next.a, next.stack) = (Bits::of(self.stack), None),
+            "plx" => (next.x, next.stack) = (self.stack, None),
+            "ply" => (next.y, next.stack) = (self.stack, None),
+            "php" | "plp" | "txs" => next.stack = None,
             // The carry is not followed; these change only one register.
-            "adc" | "sbc" | "pla" | "rol" | "ror" => next.a = None,
-            "plx" | "tsx" => next.x = None,
-            "ply" => next.y = None,
-            "sta" | "stx" | "sty" | "stz" | "cmp" | "cpx" | "cpy" | "bit" | "nop" | "pha"
-            | "php" | "phx" | "phy" | "txs" | "clc" | "sec" | "cli" | "sei" | "cld" | "sed"
-            | "clv" | "jmp" | "bra" => {}
+            "adc" | "sbc" | "rol" | "ror" => next.a = Bits::default(),
+            "tsx" => next.x = None,
+            "sta" | "stx" | "sty" | "stz" | "cmp" | "cpx" | "cpy" | "bit" | "nop" | "clc"
+            | "sec" | "cli" | "sei" | "cld" | "sed" | "clv" | "jmp" | "bra" => {}
             // A conditional branch among them: it may close a loop, whose
             // later rounds go on with other values than the first.
             _ => {
@@ -937,13 +1053,13 @@ impl Values {
         }
         let stored = match d.mnemonic {
             "sta" => Some(self.a),
-            "stx" => Some(self.x),
-            "sty" => Some(self.y),
-            "stz" => Some(Some(0)),
+            "stx" => Some(Bits::of(self.x)),
+            "sty" => Some(Bits::of(self.y)),
+            "stz" => Some(Bits::of(Some(0))),
             "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "rmb" | "smb"
                 if !acc =>
             {
-                Some(None)
+                Some(Bits::default())
             }
             _ => None,
         };
@@ -951,7 +1067,7 @@ impl Values {
             // Simplification: one cell of RAM, the last one written; a
             // write through an index may hit it, so it forgets it.
             next.ram = match (direct, value) {
-                (Some(addr), Some(value)) if addr < 0x0800 => Some((addr, value)),
+                (Some(addr), value) if addr < 0x0800 && value.known != 0 => Some((addr, value)),
                 (Some(addr), _) if self.ram.is_some_and(|(cell, _)| cell != addr) => self.ram,
                 _ => None,
             };
@@ -962,7 +1078,7 @@ impl Values {
     /// The address `d` writes to, if absolute, the value it writes,
     /// whether it reads and modifies, and whether the address is sure:
     /// with an unknown index it is the base, the first of 256.
-    fn written(self, d: &Decoded) -> Option<(u16, Option<u8>, bool, bool)> {
+    fn written(self, d: &Decoded) -> Option<(u16, Bits, bool, bool)> {
         let index = match d.mode {
             Mode::Absolute => Some(0),
             Mode::AbsoluteX => self.x,
@@ -971,12 +1087,12 @@ impl Values {
         };
         let (value, rmw) = match d.mnemonic {
             "sta" => (self.a, false),
-            "stx" => (self.x, false),
-            "sty" => (self.y, false),
-            "stz" => (Some(0), false),
-            "sax" => (self.a.zip(self.x).map(|(a, x)| a & x), false),
+            "stx" => (Bits::of(self.x), false),
+            "sty" => (Bits::of(self.y), false),
+            "stz" => (Bits::of(Some(0)), false),
+            "sax" => (self.a.and(Bits::of(self.x)), false),
             "inc" | "dec" | "asl" | "lsr" | "rol" | "ror" | "trb" | "tsb" | "slo" | "rla"
-            | "sre" | "rra" | "dcp" | "isc" => (None, true),
+            | "sre" | "rra" | "dcp" | "isc" => (Bits::default(), true),
             _ => return None,
         };
         let addr = (operand(d) as u16).wrapping_add(u16::from(index.unwrap_or(0)));
@@ -1164,6 +1280,10 @@ const MAX_DEPTH: usize = 64;
 const MAX_WALKS: usize = 1 << 24;
 /// The most instructions looked at to tell a dispatcher.
 const MAX_PEEK: usize = 32;
+/// The most instructions followed through a routine for the bank it
+/// selects, along all its ways: enough for a few ways that each make
+/// MMC1's five writes to two registers.
+const MAX_THROUGH: usize = 256;
 /// The most pointers read from one table found by tracing.
 const MAX_TABLE: usize = 256;
 
@@ -1390,7 +1510,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 let entered = match call {
                     Some(_) => State::new(next.widths),
                     None if is_call(&d) => State {
-                        values: state.values,
+                        values: state.values.called(),
                         ..next.clone()
                     },
                     None => next.clone(),
@@ -1401,7 +1521,7 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                 if let Some(callee) = target.filter(|_| call.is_none() && is_call(&d))
                     && let Some(banking) = self.banking
                 {
-                    match self.through(callee, state.values) {
+                    match self.through(callee, state.values.called()) {
                         Some((values, selected)) => {
                             next.values = values;
                             if let Some(selected) = selected {
@@ -1642,41 +1762,86 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     }
 
     /// The values the routine at `addr` returns with, entered with
-    /// `values`, and the last bank it selects, if any: along its first
-    /// instructions, without a call, branches assumed not taken. None if
-    /// no return is found that way.
-    fn through(&self, mut addr: u32, mut values: Values) -> Option<(Values, Option<Option<u8>>)> {
+    /// `values`, and the last bank it selects, if any: along both ways of
+    /// each conditional branch, as flags are not followed, without a
+    /// call, and not twice through an instruction with the same values.
+    /// Simplification: a way that calls or stops is left out, and so are
+    /// those still going when all together have run too long, so the ways
+    /// that return decide: what they agree on is known, and the bank if
+    /// they select the same. None if no way returns.
+    fn through(&self, addr: u32, values: Values) -> Option<(Values, Option<Option<u8>>)> {
         let banking = self.banking?;
-        let mut selected = None;
-        for _ in 0..MAX_PEEK {
-            let (s, off) = (self.resolve)(addr)?;
-            let d = decode(
-                self.segments[s].data,
-                off,
-                addr,
-                self.cpu,
-                Widths::default(),
-            )?;
-            if d.mnemonic == "rts" {
-                return Some((values, selected));
-            }
-            let (to, falls_through) = flow(&d);
-            if is_call(&d) || (to.is_none() && !falls_through) {
-                return None;
-            }
-            let mut next = values.after(&d);
-            let switched = banking.select(&d, values, &mut next.latch);
-            values = next;
-            addr = match (to, falls_through) {
-                (Some(to), false) => to,
-                _ => following(&d),
-            };
-            if let Some(bank) = switched {
-                selected = Some(bank);
-                addr = banking.rebank(bank, addr);
+        let mut ways = vec![(addr, values, None)];
+        let mut seen = HashSet::new();
+        let mut ends: Vec<(Values, Option<Option<u8>>)> = Vec::new();
+        let mut steps = 0;
+        'ways: while let Some((mut addr, mut values, mut selected)) = ways.pop() {
+            while seen.insert((addr, values, selected)) {
+                steps += 1;
+                if steps > MAX_THROUGH {
+                    break 'ways;
+                }
+                let Some(d) = (self.resolve)(addr).and_then(|(s, off)| {
+                    decode(
+                        self.segments[s].data,
+                        off,
+                        addr,
+                        self.cpu,
+                        Widths::default(),
+                    )
+                }) else {
+                    continue 'ways;
+                };
+                if d.mnemonic == "rts" {
+                    ends.push((values, selected));
+                    break;
+                }
+                let (to, falls_through) = flow(&d);
+                if is_call(&d) || (to.is_none() && !falls_through) {
+                    continue 'ways;
+                }
+                // Each way has its own values, so a branch keeps them; a
+                // loop ends where it repeats them, or on the step limit.
+                let mut next = match to.is_some() && falls_through {
+                    true => values,
+                    false => values.after(&d),
+                };
+                let switched = banking.select(&d, values, &mut next.latch);
+                values = next;
+                if let Some(bank) = switched {
+                    selected = Some(bank);
+                }
+                let at = |a| switched.map_or(a, |bank| banking.rebank(bank, a));
+                addr = match (to, falls_through) {
+                    (Some(to), false) => at(to),
+                    (Some(to), true) => {
+                        ways.push((at(to), values, selected));
+                        at(following(&d))
+                    }
+                    _ => at(following(&d)),
+                };
             }
         }
-        None
+        let values = ends
+            .iter()
+            .map(|&(values, _)| values)
+            .reduce(Values::join)?;
+        // A way that selects nothing keeps the bank the routine runs in.
+        // Simplification: one that selects an unknown bank is taken to
+        // restore the one it was called in, as routines that switch for a
+        // while do, so it leaves the decision to the others; if all do,
+        // the bank is unknown.
+        let entry = (addr >> 16) as u8;
+        let banks: HashSet<u8> = ends
+            .iter()
+            .filter_map(|&(_, selected)| selected.unwrap_or(Some(entry)))
+            .collect();
+        let selected = match banks.len() {
+            1 if ends.iter().all(|end| end.1.is_none()) => None,
+            1 => Some(banks.into_iter().next()),
+            _ => Some(None),
+        };
+        Some((values, selected))
     }
 
     /// Take the latest pending call, or the call its routine waits on,

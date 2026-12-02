@@ -262,14 +262,14 @@ impl Rom {
         // With 32K at most there is nothing to switch: the one bank that
         // could be switched in sits at $8000 (some MMC1 games reset there).
         let board = match board {
-            Board::Whole32 | Board::Last16 if prg.len() <= 0x8000 => Board::Fixed,
+            Board::Whole32 | Board::Last16 | Board::Halves16 if prg.len() <= 0x8000 => Board::Fixed,
             board => board,
         };
         let len = prg.len();
         // The bank byte numbers the banks, so there are 256 at most.
         let fits = match board {
             Board::Fixed => matches!(len, 0x2000 | 0x4000 | 0x8000),
-            Board::Last16 => len.is_multiple_of(0x4000) && len <= 0x100 * 0x4000,
+            Board::Last16 | Board::Halves16 => len.is_multiple_of(0x4000) && len <= 0x100 * 0x4000,
             Board::Last8 => len.is_multiple_of(0x2000) && (0x4000..=0x100 * 0x2000).contains(&len),
             Board::Whole32 => len.is_multiple_of(0x8000) && len <= 0x100 * 0x8000,
         };
@@ -280,9 +280,15 @@ impl Rom {
         }
         let (size, windows): (usize, Vec<Window>) = match board {
             Board::Fixed => (len, vec![window(0x8000, 0x1_0000, true)]),
-            Board::Last16 => {
-                let mut w = vec![window(0x8000, 0xC000, false); prg.len() / 0x4000 - 1];
-                w.push(window(0xC000, 0x1_0000, true));
+            Board::Last16 | Board::Halves16 => {
+                let banks = len / 0x4000;
+                let fixed = |i| i == banks - 1 || (board == Board::Halves16 && i % 16 == 15);
+                let w = (0..banks)
+                    .map(|i| match fixed(i) {
+                        true => window(0xC000, 0x1_0000, true),
+                        false => window(0x8000, 0xC000, false),
+                    })
+                    .collect();
                 (0x4000, w)
             }
             Board::Last8 => {
@@ -338,6 +344,7 @@ impl Rom {
                 switch,
                 banks: windows.len() as u32,
                 unknown: fixed.then(|| windows.len() as u32 - 1),
+                halves: windows.len() > 16 && windows[15].fixed,
             });
         }
     }
@@ -369,10 +376,18 @@ impl Rom {
                 if index >= windows.len() {
                     return None;
                 }
-                let covers = |w: &&Window| (w.start..w.end).contains(&low);
-                let index = match windows.get(index).filter(covers) {
-                    Some(_) => index,
-                    None => windows.iter().position(|w| w.fixed && covers(&w))?,
+                let covers = |w: &Window| (w.start..w.end).contains(&low);
+                // Of several fixed banks, the first from this one on: the
+                // one of its half on MMC1 with two halves.
+                let mut fixed =
+                    (0..windows.len()).filter(|&i| windows[i].fixed && covers(&windows[i]));
+                let index = if covers(&windows[index]) {
+                    index
+                } else {
+                    fixed
+                        .clone()
+                        .find(|&i| i >= index)
+                        .or_else(|| fixed.next())?
                 };
                 let size = self.pieces[index].data().len() as u32;
                 (index, ((low - windows[index].start) % size) as usize)
@@ -914,6 +929,46 @@ mod tests {
         let mut r = uxrom(&indexed, 0xC000);
         r.trace_vectors();
         assert_eq!(switched(&r, 0x03_0000), [0x02_8000, 0x02_8001]);
+        // A routine is followed both ways at a branch, as flags are not:
+        // where the ways select different banks, the bank is unknown, and
+        // where they select the same, it is that one.
+        let call = |routine: &[u8]| {
+            let mut code = vec![0x20, 0x10, 0xC0, 0x20, 0x00, 0x80, 0x4C, 0x06, 0xC0];
+            code.resize(0x10, 0);
+            code.extend(routine); // $c010
+            code
+        };
+        #[rustfmt::skip]
+        let either = [
+            0xA9, 0x00, 0xF0, 0x02, 0xA9, 0x01, // lda #0; beq sel; lda #1
+            0x8D, 0x00, 0x80, 0x60,             // sel: sta $8000; rts
+        ];
+        let mut r = uxrom(&call(&either), 0xC000);
+        r.trace_vectors();
+        assert!(switched(&r, 0x03_0000).is_empty());
+        #[rustfmt::skip]
+        let same = [
+            0xA9, 0x02, 0xF0, 0x01, 0xEA,       // lda #2; beq sel; nop
+            0x8D, 0x00, 0x80, 0x60,             // sel: sta $8000; rts
+        ];
+        let mut r = uxrom(&call(&same), 0xC000);
+        r.trace_vectors();
+        assert_eq!(switched(&r, 0x03_0000), [0x02_8000, 0x02_8001]);
+        // A way that switches for a while and restores an unknown bank
+        // leaves it to the other, which keeps bank 1 of the caller.
+        #[rustfmt::skip]
+        let restore = [
+            0xA9, 0x01, 0x8D, 0x00, 0x80,       // lda #1; sta $8000
+            0x20, 0x10, 0xC0, 0x20, 0x00, 0x80, // jsr $c010; jsr $8000
+            0x4C, 0x0B, 0xC0, 0x00, 0x00,       // jmp *
+            0xA5, 0x10, 0xF0, 0x0A,             // $c010: lda $10; beq done
+            0xA9, 0x02, 0x8D, 0x00, 0x80,       // lda #2; sta $8000
+            0xA5, 0x10, 0x8D, 0x00, 0x80,       // lda $10; sta $8000
+            0x60,                               // done: rts
+        ];
+        let mut r = uxrom(&restore, 0xC000);
+        r.trace_vectors();
+        assert_eq!(switched(&r, 0x03_0000), [0x01_8000, 0x01_8001]);
         // An entry without a bank byte into the fixed bank does not assume
         // the first bank switched in.
         let mut r = uxrom(&[0x4C, 0x00, 0x80], 0xC100);
@@ -940,6 +995,53 @@ mod tests {
         r.switch_banks(Switch::of_mapper(4).unwrap());
         r.trace_vectors();
         assert!(switched(&r, 0x06_0000).is_empty());
+    }
+
+    #[test]
+    fn surom_switches_both_halves() {
+        // MMC1 of 512K: banks 15 and 31 fixed at $C000, one per half.
+        // Reset in bank 31 selects bank $1E through a routine that writes
+        // the low bits to $E000 and bit 4 to the first CHR register, with
+        // a byte whose other bits come from RAM, then calls $8000.
+        let mut prg = vec![0u8; 0x8_0000];
+        #[rustfmt::skip]
+        let reset = [
+            0xA9, 0x1E, 0x20, 0x20, 0xC0, // lda #$1e; jsr $c020
+            0x20, 0x00, 0x80, 0x4C, 0x08, 0xC0, // jsr $8000; jmp *
+        ];
+        let mut routine = vec![0x48, 0x29, 0x0F]; // pha; and #$0f
+        for i in 0..5 {
+            routine.extend([0x8D, 0x00, 0xE0]); // sta $e000
+            routine.extend(if i < 4 { &[0x4A][..] } else { &[] }); // lsr
+        }
+        routine.extend([0x68, 0x29, 0x10, 0x05, 0x10]); // pla; and #$10; ora $10
+        for i in 0..5 {
+            routine.extend([0x8D, 0x00, 0xA0]); // sta $a000
+            routine.extend(if i < 4 { &[0x4A][..] } else { &[] }); // lsr
+        }
+        routine.push(0x60);
+        let fixed = 31 * 0x4000;
+        prg[fixed..fixed + reset.len()].copy_from_slice(&reset);
+        prg[fixed + 0x20..fixed + 0x20 + routine.len()].copy_from_slice(&routine);
+        prg[fixed + 0x3FFC..fixed + 0x3FFE].copy_from_slice(&[0x00, 0xC0]);
+        for bank in [14, 30] {
+            prg[bank * 0x4000..bank * 0x4000 + 2].copy_from_slice(&[0xEA, 0x60]);
+        }
+        let mut r = Rom::nes(&prg, Board::Halves16, Cpu::M6502).unwrap();
+        assert_eq!(r.origins()[14..17], [0x0E_8000, 0x0F_C000, 0x10_8000]);
+        // A fixed address is in the fixed bank of the half.
+        assert_eq!(r.locate(0xC001), Some((15, 1)));
+        assert_eq!(r.locate(0x03_C001), Some((15, 1)));
+        assert_eq!(r.locate(0x14_C001), Some((31, 1)));
+        r.switch_banks(Switch::of_mapper(1).unwrap());
+        r.trace_vectors();
+        let switched: Vec<u32> = r
+            .disassemble()
+            .into_iter()
+            .filter(|l| (l.address as u16) < 0xC000 && !l.text.starts_with('.'))
+            .map(|l| l.address)
+            .collect();
+        assert_eq!(switched, [0x1E_8000, 0x1E_8001]);
     }
 
     #[test]
