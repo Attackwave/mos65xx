@@ -62,7 +62,7 @@ mos65xx-asm -o - - < hello.s        # binary image on stdout
 | `input` | Assembly source; `-` reads stdin (stdin requires an explicit `-o`) |
 | `-o, --output FILE` | Output file; `-` writes stdout. Default: the input with a `.bin`/`.srec`/`.hex` extension |
 | `-f, --format FMT` | `binary`, `srecord`, or `intel-hex` (default `binary`) |
-| `--origin ADDR` | Initial location counter, `$hex`/`0xhex`/decimal (default `0`), with a bank byte on the 65C816; an `.org` in the source overrides it |
+| `--origin ADDR` | Initial location counter, `$hex`/`0xhex`/`%binary`/decimal (default `0`), with a bank byte on the 65C816; an `.org` in the source overrides it |
 | `-c, --cpu NAME` | CPU level (default `6502`); a `.setcpu` directive in the source overrides it |
 | `-I, --include DIR` | Add an `.include` search path, repeatable |
 | `--sym FILE` | Write the symbol table to FILE |
@@ -302,7 +302,7 @@ Note the `-o again.bin` in the last line: without it the assembler would name it
 |--------|-------------|
 | `input` | Binary image to disassemble; `-` reads stdin |
 | `-o, --output FILE` | Output file; default and `-`: stdout |
-| `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/decimal (default `0`); with a bank byte on the 65C816 |
+| `-a, --address ADDR` | Address of the first byte, `$hex`/`0xhex`/`%binary`/decimal (default `0`); with a bank byte on the 65C816 |
 | `-c, --cpu NAME` | CPU level (default `6502`; with `--map lorom\|hirom` `65816`, the only level it takes; with `--map nes` any but `65816`) |
 | `-r, --raw` | Show the instruction bytes on each line; conflicts with `--source` |
 | `--source` | Emit assembler source instead of a listing |
@@ -389,7 +389,7 @@ cat game/bank_*.bin > again.sfc   # the ROM without its copier header
 | 4, 118, 119 | MMC3 | 8K switched in at `$8000` or `$A000`, the last two fixed at `$C000` and `$E000` (PRG mode 0) |
 | 7, 11, 34, 66, 79 | AxROM, Color Dreams, BNROM, GxROM, NINA | 32K switched in at `$8000`, none fixed |
 
-Other mappers are refused. A PRG of 32K at most switches nothing and is read as if it did not switch. An MMC3 bank goes to `$A000` where more of its `jsr` and `jmp` operands point there than to `$8000`–`$9FFF`.
+Other mappers are refused. A PRG of 32K at most switches nothing on the boards with 16K or 32K banks and is read as if it did not switch; MMC3 switches 8K banks within it all the same. An MMC3 bank goes to `$A000` where more of its `jsr` and `jmp` operands point there than to `$8000`–`$9FFF`.
 
 The 6502 has no bank byte, so the disassembler lends one: the bank byte of an address is the index of the bank in the PRG. The second bank of a UxROM is `$018000`–`$01BFFF`, its fixed one, the last of eight, starts at `$07C000`. `--entry`, `--table`, `--data`, `--symbols`, the listing and the warnings use these addresses. An address without a bank byte is one of the first bank, or of a fixed bank if the first does not cover it, so `--entry '$c123'` reaches the fixed bank of a UxROM, with no switched bank known there; `--entry '$01c123'` runs the same code with the second bank switched in. A bank byte past the last bank is refused. Each bank's source is disassembled at its CPU address (`.org $8000`), so it assembles back to its bank with `mos65xx-asm` at the 6502 level; `bank_00.s`, `bank_01.s` and so on are, in order, the PRG.
 

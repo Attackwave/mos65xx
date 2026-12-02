@@ -256,10 +256,12 @@ impl Header {
     /// The header of `file`. The PRG has to be in the file; the CHR after
     /// it is not read and may be cut short.
     pub fn parse(file: &[u8]) -> Result<Header, Error> {
+        if !file.starts_with(b"NES\x1A") {
+            return Err(Error::BadHeader("not an iNES file"));
+        }
         let h = file
             .get(..HEADER_BYTES)
-            .filter(|h| h.starts_with(b"NES\x1A"))
-            .ok_or(Error::BadHeader("not an iNES file"))?;
+            .ok_or(Error::BadHeader("the iNES header is cut short"))?;
         let start = HEADER_BYTES + if h[6] & 0x04 != 0 { TRAINER_BYTES } else { 0 };
         // The rules of the NES 2.0 specification for telling the formats
         // apart: NES 2.0 only where the sizes it gives fit the file, since
@@ -354,6 +356,10 @@ mod tests {
         let h = *b"NES\x1A\x02\x00\0\0\0\0\0\0\0\0\0\0";
         let bad = |f: &[u8]| Header::parse(f).err();
         assert_eq!(bad(b"NES"), Some(Error::BadHeader("not an iNES file")));
+        assert_eq!(
+            bad(b"NES\x1A\x01"),
+            Some(Error::BadHeader("the iNES header is cut short"))
+        );
         assert_eq!(bad(&[0; 64]), Some(Error::BadHeader("not an iNES file")));
         assert_eq!(
             bad(&file(h, 1, false)),
