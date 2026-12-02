@@ -38,13 +38,13 @@ struct Args {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Address of the first byte ($hex, 0xhex or decimal; with a bank byte
-    /// on the 65816)
+    /// Address of the first byte ($hex, 0xhex, %binary or decimal; with a
+    /// bank byte on the 65816)
     #[arg(short, long, default_value = "0", conflicts_with = "map")]
     address: String,
 
     /// CPU target (6502/6507/6510, 65c02/w65c02/65sc02, 6502x, 65816;
-    /// default 6502, with --map 65816)
+    /// default 6502, with --map lorom or hirom 65816)
     #[arg(short, long)]
     cpu: Option<String>,
 
@@ -498,7 +498,7 @@ fn configure(target: &mut dyn Target, args: &Args, cpu: Cpu) -> Result<(), Strin
     }
     if target.trace_vectors().is_empty() && args.entries.is_empty() && from_tables == 0 {
         return Err(
-            "--trace: the image holds no interrupt vector to start from; give --entry".to_string(),
+            "tracing: the image holds no interrupt vector to start from, and no --entry or --table leads into it; give --entry".to_string(),
         );
     }
     let found = target.findings();

@@ -27,7 +27,7 @@ struct Args {
     #[arg(short, long, value_enum, default_value = "binary")]
     format: OutputFormatArg,
 
-    /// Initial location counter ($hex, 0xhex or decimal; with a bank byte
+    /// Initial location counter ($hex, 0xhex, %binary or decimal; with a bank byte
     /// on the 65816); an `.org` in the source overrides it
     #[arg(long, default_value = "0")]
     origin: String,
