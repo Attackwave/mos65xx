@@ -10,6 +10,9 @@ such file fails the run: its terms would be missing from the release.
 
 Next to OUTPUT it puts RUST-LIBRARY-COPYRIGHT.html, the notices of the Rust
 standard library compiled into every binary, as the toolchain ships them.
+For a musl target it appends the notice of the musl C library, which the
+toolchain links in statically; the run fails if the bundled musl is not
+the version the stored notice belongs to.
 """
 
 import json
@@ -17,6 +20,23 @@ import pathlib
 import shutil
 import subprocess
 import sys
+
+
+MUSL_VERSION = "1.2.5"
+MUSL_NOTICE = pathlib.Path(__file__).parent.parent / "licenses" / f"musl-{MUSL_VERSION}-COPYRIGHT"
+
+
+def musl_notice(sysroot: str, target: str) -> str:
+    """The musl notice for a musl target, empty for any other."""
+    if not target.endswith("-musl"):
+        return ""
+    libc = pathlib.Path(sysroot, "lib", "rustlib", target, "lib", "self-contained", "libc.a")
+    # Simplification: musl keeps its version as a bare NUL-terminated string
+    # in libc.a; probing for it beats parsing the archive.
+    if f"\0{MUSL_VERSION}\0".encode() not in libc.read_bytes():
+        sys.exit(f"{libc} is not musl {MUSL_VERSION}: update {MUSL_NOTICE.name}")
+    text = MUSL_NOTICE.read_text(encoding="utf-8").rstrip()
+    return f"{'=' * 72}\nmusl {MUSL_VERSION} (MIT), the C library linked in statically\n{'=' * 72}\n\n{text}\n"
 
 
 def main() -> None:
@@ -54,15 +74,16 @@ def main() -> None:
         parts.append(f"{'=' * 72}\n{pkg['name']} {pkg['version']} ({pkg.get('license') or 'see below'})\n{'=' * 72}\n")
         for f in files:
             parts.append(f"--- {f.name}\n\n{f.read_text(encoding='utf-8', errors='replace').rstrip()}\n\n")
-    output.write_text(
-        "The binaries in this archive are built from the following third-party crates,\n"
-        "and from the Rust standard library, whose terms are in RUST-LIBRARY-COPYRIGHT.html.\n\n"
-        + "".join(parts),
-        encoding="utf-8",
-    )
     sysroot = subprocess.run(
         ["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True
     ).stdout.strip()
+    output.write_text(
+        "The binaries in this archive are built from the following third-party crates,\n"
+        "and from the Rust standard library, whose terms are in RUST-LIBRARY-COPYRIGHT.html.\n\n"
+        + "".join(parts)
+        + musl_notice(sysroot, target),
+        encoding="utf-8",
+    )
     library = pathlib.Path(sysroot, "share", "doc", "rust", "COPYRIGHT-library.html")
     if not library.is_file():
         sys.exit(f"the toolchain ships no {library}")
