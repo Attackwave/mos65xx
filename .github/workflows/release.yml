@@ -14,14 +14,14 @@ on:
 permissions:
   contents: read
 
-# One run per released commit. A duplicate run for the same commit (the
-# same tag pushed twice, a second trigger for one push) is cancelled
-# instead of sitting in the environment's approval queue until GitHub
-# fails it after 30 days. Keyed on the commit, not the ref: a later push
-# to main must not cancel a release still waiting for approval.
+# One run per released commit at a time. A second run for the same commit
+# (the tag pushed by hand after a release from main) waits instead of
+# cancelling the first, which may be publishing; the publish job refuses
+# a release that already has assets. Keyed on the commit, not the ref: a
+# later push to main must not hold up a release.
 concurrency:
   group: release-${{ github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   version:
@@ -59,6 +59,13 @@ jobs:
             title=$(printf '%s\n' "$HEAD_MESSAGE" | head -n 1)
             version=$(printf '%s\n' "$title" | sed -nE 's/^Release ([0-9]+\.[0-9]+\.[0-9]+)( \(#[0-9]+\))?$/\1/p')
             if [ -z "$version" ]; then
+              # A commit meant as a release that does not read as one
+              # (`Release v0.8.0`, `Release 0.8`) fails here, rather than
+              # passing as a run that released nothing.
+              if printf '%s\n' "$title" | grep -qiE '^release([^a-z]|$)'; then
+                echo "a release commit without a version X.Y.Z: $title" >&2
+                exit 1
+              fi
               echo "not a release commit: $title"
               echo "release=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -142,9 +149,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # A fixed toolchain: a re-run of a release builds the same binaries,
+      # which its checksums and attestations describe. Raise it with each
+      # release as a change of its own.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: Build release binaries
@@ -234,6 +244,22 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # A release is published once. Assets already there (a second run
+      # for the same version) are left alone and the run fails, rather
+      # than having binaries change under a published version.
+      - name: Refuse a release that has assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -eu
+          if assets=$(gh release view "v$VERSION" --json assets --jq '.assets | length' 2>/dev/null) \
+            && [ "$assets" -gt 0 ]; then
+            echo "v$VERSION already has $assets assets; delete the release to publish it again" >&2
+            exit 1
+          fi
+
       - name: Download platform archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

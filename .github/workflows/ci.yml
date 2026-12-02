@@ -164,7 +164,11 @@ jobs:
         # symbolizer call on every newly discovered coverage edge.
         env:
           ASAN_OPTIONS: symbolize=0
-        run: cargo fuzz run "${{ matrix.target }}" -- -max_total_time=60 -timeout=10
+        # A target that needs seeds, or longer inputs, gets them from
+        # fuzz/seed.sh.
+        run: |
+          flags=$(sh fuzz/seed.sh "${{ matrix.target }}")
+          cargo fuzz run "${{ matrix.target }}" -- -max_total_time=60 -timeout=10 $flags
 
   # The required status check is named fuzz-smoke; this job keeps that name
   # and fails unless every target passed, or all were skipped because this

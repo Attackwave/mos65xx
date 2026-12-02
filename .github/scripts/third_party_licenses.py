@@ -7,10 +7,14 @@ Reads `cargo metadata` for the locked dependency graph, follows the normal
 (non-dev, non-build) dependencies of the `mos65xx-cli` package, and copies
 every LICENSE, COPYING or NOTICE file each crate ships. A crate without any
 such file fails the run: its terms would be missing from the release.
+
+Next to OUTPUT it puts RUST-LIBRARY-COPYRIGHT.html, the notices of the Rust
+standard library compiled into every binary, as the toolchain ships them.
 """
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -51,9 +55,18 @@ def main() -> None:
         for f in files:
             parts.append(f"--- {f.name}\n\n{f.read_text(encoding='utf-8', errors='replace').rstrip()}\n\n")
     output.write_text(
-        "The binaries in this archive are built from the following third-party crates.\n\n" + "".join(parts),
+        "The binaries in this archive are built from the following third-party crates,\n"
+        "and from the Rust standard library, whose terms are in RUST-LIBRARY-COPYRIGHT.html.\n\n"
+        + "".join(parts),
         encoding="utf-8",
     )
+    sysroot = subprocess.run(
+        ["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    library = pathlib.Path(sysroot, "share", "doc", "rust", "COPYRIGHT-library.html")
+    if not library.is_file():
+        sys.exit(f"the toolchain ships no {library}")
+    shutil.copyfile(library, output.with_name("RUST-LIBRARY-COPYRIGHT.html"))
 
 
 if __name__ == "__main__":
