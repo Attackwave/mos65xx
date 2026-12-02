@@ -247,7 +247,7 @@ A macro called like a mnemonic replaces it: after `.macro nop`, every `nop` call
 
 A macro is called by its name, followed by comma-separated arguments. A comma inside parentheses or inside a string does not separate arguments; every other comma does, so `m ($12),y` passes two arguments. An argument may be empty (`m , 2`), and a parameter without an argument is replaced by nothing.
 
-Each argument replaces its parameter wherever the parameter stands in the body as a whole identifier. Strings, character literals, numbers (`$a`, `0xa`), directive names and local labels (`@name`) are left alone. Macro bodies may contain labels, conditionals, includes and other macro calls.
+Each argument replaces its parameter wherever the parameter stands in the body as a whole identifier. Strings, character literals, numbers (`$a`, `0xa`), directive names, local labels (`@name`) and the size prefixes `z:` and `f:` in an operand are left alone. Macro bodies may contain labels, conditionals, includes and other macro calls.
 
 ### What is evaluated when
 

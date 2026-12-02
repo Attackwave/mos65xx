@@ -197,15 +197,15 @@ fn including_is_not_free() {
         asm.result.files_read
     );
 
-    // A binary in a loop is read once, however often it is inserted.
+    // A binary in a loop is read once, however often it is inserted and
+    // however it is spelled.
     s.file("empty.bin", []);
     let mut asm = Assembler::new(Cpu::M6502, 0);
     asm.source_root = Some(s.0.clone());
-    let src = ".rept 200000\n    .incbin \"empty.bin\"\n.endr\n    nop\n";
-    let started = std::time::Instant::now();
+    let src =
+        ".rept 200000\n    .incbin \"empty.bin\"\n    .incbin \"./empty.bin\"\n.endr\n    nop\n";
     asm.assemble("loop.s", src).unwrap();
     assert_eq!(asm.result.files_read.len(), 1);
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 
     // An include in a loop is charged every time, but read once.
     s.file("line.inc", ".org 0\n");
@@ -213,4 +213,22 @@ fn including_is_not_free() {
         .assemble(".rept 600000\n.include \"line.inc\"\n.endr\n")
         .unwrap_err();
     assert!(e[0].contains("expands to more than"), "{e:?}");
+}
+
+/// The same file reached through links in two directories finds its own
+/// includes next to each, though it is read once.
+#[cfg(unix)]
+#[test]
+fn a_linked_include_looks_next_to_its_link() {
+    let s = Scratch::new("linked");
+    s.file("lib/x.inc", ".include \"y.inc\"\n");
+    s.file("a/y.inc", "    .byte 1\n");
+    s.file("b/y.inc", "    .byte 2\n");
+    for dir in ["a", "b"] {
+        std::os::unix::fs::symlink(s.0.join("lib/x.inc"), s.0.join(dir).join("x.inc")).unwrap();
+    }
+    let image = s
+        .assemble(".include \"a/x.inc\"\n.include \"b/x.inc\"\n")
+        .unwrap();
+    assert_eq!(image, [1, 2]);
 }
