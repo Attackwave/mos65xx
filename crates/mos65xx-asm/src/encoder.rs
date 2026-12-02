@@ -506,9 +506,12 @@ fn choose_mode(
         Shape::None if has(Mode::Accumulator) => Ok(Mode::Accumulator),
         Shape::None => pick(Mode::Implied),
         Shape::Accumulator => pick(Mode::Accumulator),
-        // `cop $12` and `wdm $12`: an instruction with no other form takes
-        // a bare value as its immediate operand.
-        Shape::Bare(_) if modes.len() == 1 && has(Mode::Immediate) => Ok(Mode::Immediate),
+        // `cop $12`, `wdm $12` and `brk $12` take a bare value as their
+        // signature byte. Any other immediate needs its `#`, so that
+        // `rep $30` for `rep #$30` is caught.
+        Shape::Bare(_) if matches!(mnemonic, "cop" | "wdm" | "brk") && has(Mode::Immediate) => {
+            Ok(Mode::Immediate)
+        }
         // The 65816 has the immediate form in the width of a register.
         Shape::Immediate(_) if has(Mode::ImmediateM) => Ok(Mode::ImmediateM),
         Shape::Immediate(_) if has(Mode::ImmediateX) => Ok(Mode::ImmediateX),
@@ -1117,6 +1120,13 @@ mod tests {
         assert_eq!(ok("wdm #$12"), [0x42, 0x12]);
         assert_eq!(ok("cop $12"), [0x02, 0x12]);
         assert_eq!(ok("wdm $12"), [0x42, 0x12]);
+        assert_eq!(ok("brk $12"), [0x00, 0x12]);
+        // Any other immediate needs its `#`: `rep $30` is a typo.
+        for text in ["rep $30", "sep $30"] {
+            assert!(asm(WIDE, text).is_err(), "{text}");
+        }
+        assert!(asm(Cpu::M6502X, "anc $12").is_err());
+        assert_eq!(asm(Cpu::M6502X, "anc #$12").unwrap(), [0x0B, 0x12]);
         assert_eq!(ok("jml ($1234)"), [0xDC, 0x34, 0x12]);
         assert_eq!(ok("xba"), [0xEB]);
         assert_eq!(ok("rtl"), [0x6B]);
