@@ -1362,8 +1362,17 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                     self.claim(&read, targets, next.widths);
                 }
                 Some(Pushed::Jump(to, back)) => {
-                    for addr in back.into_iter().chain([to]) {
-                        self.work.push((addr, State::new(next.widths), true));
+                    self.work.push((to, State::new(next.widths), true));
+                    // A call: the path goes on where the routine returns,
+                    // with the widths it returns with.
+                    if let Some(back) = back {
+                        self.pending.push(Call {
+                            segment: s,
+                            at,
+                            target: to,
+                            next: back,
+                            state: next.clone(),
+                        });
                     }
                 }
                 None => {}
@@ -1452,10 +1461,12 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
     /// more than it pushed, so the address its call pushed, and then
     /// leaves through a jump through memory, within its first
     /// instructions and without a call or a return. Branches are assumed
-    /// not taken. If so, whether its pointers are long: the loads through
-    /// a pointer with Y read more than two bytes; unknown when it reads
-    /// none that way.
+    /// not taken; but where a branch leads to a return, the routine may
+    /// return as any other and is none. If so, whether its pointers are
+    /// long: the loads through a pointer with Y read more than two bytes;
+    /// unknown when it reads none that way.
     fn peek(&self, mut addr: u32, widths: Widths) -> Option<Option<bool>> {
+        let start = addr;
         let mut state = State::new(widths);
         let mut depth = 0i32;
         let mut pulled = false;
@@ -1484,7 +1495,8 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
                     Mode::Indirect | Mode::IndirectX | Mode::AbsoluteIndirectLong
                 )
             {
-                return pulled.then_some((read > 0).then_some(read > 2));
+                return (pulled && !self.may_return(start, widths))
+                    .then_some((read > 0).then_some(read > 2));
             }
             if is_call(&d) || (to.is_none() && !falls_through) {
                 return None;
@@ -1496,6 +1508,37 @@ impl<R: Fn(u32) -> Option<(usize, usize)>> Tracer<'_, R> {
             };
         }
         None
+    }
+
+    /// Whether a return lies within the first instructions of the routine
+    /// at `addr`, along any of the ways its branches take; a call is
+    /// assumed to return.
+    fn may_return(&self, addr: u32, widths: Widths) -> bool {
+        let mut todo = vec![(addr, widths)];
+        let mut seen = HashSet::new();
+        while let Some((addr, widths)) = todo.pop() {
+            if seen.len() == 2 * MAX_PEEK || !seen.insert(addr) {
+                continue;
+            }
+            let Some((s, off)) = (self.resolve)(addr) else {
+                continue;
+            };
+            let Some(d) = decode(self.segments[s].data, off, addr, self.cpu, widths) else {
+                continue;
+            };
+            if matches!(d.mnemonic, "rts" | "rtl") {
+                return true;
+            }
+            let widths = widths_after(&d, widths);
+            let (to, falls_through) = flow(&d);
+            if !is_call(&d) {
+                todo.extend(to.map(|to| (to, widths)));
+            }
+            if falls_through {
+                todo.push((following(&d), widths));
+            }
+        }
+        false
     }
 
     /// Read the table of code pointers at `start`, which the instruction
@@ -1797,8 +1840,9 @@ enum Pushed {
 /// What the traced code right before the `RTS` at `off` in `data`
 /// pushes, in `bank`:
 /// - `LDA hi,X; PHA; LDA lo,X; PHA` (or with Y) with an 8-bit
-///   accumulator: a table, of words when `hi` is `lo + 1`, else of low
-///   bytes and of high bytes of their own;
+///   accumulator, on a CPU without a data bank: a table, of words when
+///   `hi` is `lo + 1`, else of low bytes and of high bytes of their own
+///   (the 65816 loads from its data bank, which tracing does not know);
 /// - `PEA to` (65816), with `PEA back` before it a call that returns to
 ///   `back`.
 fn pushed(
@@ -1812,6 +1856,7 @@ fn pushed(
     let word = |lo: u8, hi: u8| bank | u32::from(u16::from_le_bytes([lo, hi]));
     let next = |lo: u8, hi: u8| bank | u32::from(u16::from_le_bytes([lo, hi]).wrapping_add(1));
     if let Some((at, &[load @ (0xB9 | 0xBD), hl, hh, 0x48, again, ll, lh, 0x48])) = before(8)
+        && cpu != Cpu::M65816
         && load == again
         && [at, at + 4]
             .iter()
@@ -2344,6 +2389,15 @@ L0809:
             assert_eq!(texts(&d)[6..], [bytes.as_str(), "rts", "nop", "rts"]);
             assert!(d.warnings().is_empty());
         }
+        // The 65816 loads such a table from its data bank, which tracing
+        // does not know: the RTS leads nowhere.
+        let mut data = vec![
+            0xA2, 0x00, 0xBD, 0x0C, 0x80, 0x48, 0xBD, 0x0B, 0x80, 0x48, 0x60,
+        ];
+        data.extend([0x0E, 0x80, 0x0F, 0x80, 0x60, 0xEA, 0x60]);
+        let mut d = traced(&data, 0x8000, Cpu::M65816, &entry);
+        d.find_tables();
+        assert_eq!(texts(&d)[5..], ["rts", ".byte $0e,$80,$0f,$80,$60,$ea,$60"]);
 
         // PEA of where to return to, PEA of where to go, RTS: a call of
         // NOP; RTS that returns to NOP; RTS.
@@ -2354,6 +2408,36 @@ L0809:
         d.find_tables();
         assert_eq!(texts(&d)[2..], ["rts", "nop", "rts", "nop", "rts"]);
         assert!(d.warnings().is_empty());
+        // The return point is decoded with the widths the routine returns
+        // with: REP #$20; RTS leaves a 16-bit accumulator.
+        #[rustfmt::skip]
+        let data = [
+            0xF4, 0x08, 0x80, 0xF4, 0x0C, 0x80, 0x60, 0x00, // pea; pea; rts
+            0x00, 0xA9, 0x34, 0x12, 0x60,                   // $8009: lda #$1234; rts
+            0xC2, 0x20, 0x60,                               // $800d: rep #$20; rts
+        ];
+        let mut d = traced(&data, 0x8000, Cpu::M65816, &entry);
+        d.find_tables();
+        assert!(
+            texts(&d).contains(&"lda #$1234".to_string()),
+            "{:?}",
+            texts(&d)
+        );
+        assert!(d.warnings().is_empty());
+
+        // A routine that pulls its return address on one way and returns
+        // on the other is taken for a dispatcher; where no table follows
+        // a call, the path goes on behind it.
+        #[rustfmt::skip]
+        let data = [
+            0x20, 0x10, 0xC0, 0xA9, 0xC0, 0x4C, 0x00, 0xC0, // jsr; lda #$c0; jmp
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0xA5, 0x10, 0xD0, 0x05, 0x68, 0x68,             // $c010: lda $10; bne; pla; pla
+            0x6C, 0x00, 0x03, 0x60,                         // jmp ($0300); rts
+        ];
+        let mut d = traced(&data, 0xC000, Cpu::M6502, &[(0xC000, Widths::default())]);
+        d.find_tables();
+        assert_eq!(texts(&d)[1], "lda #$c0");
 
         // JSR to a dispatcher that pulls its return address and jumps
         // through the pointer after it; the words behind the call lead
